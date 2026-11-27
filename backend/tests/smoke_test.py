@@ -1,0 +1,210 @@
+"""Run with: python backend/tests/smoke_test.py (requires backend requirements + httpx)."""
+import os, tempfile
+from pathlib import Path
+_tmp = tempfile.TemporaryDirectory()
+os.environ["DATABASE_URL"] = "sqlite:///" + str(Path(_tmp.name) / "test.db")
+os.environ["JWT_SECRET"] = "test-only-secret-not-for-production-000000000000"
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from app.main import app, SessionLocal, Account
+
+client = TestClient(app)
+assert client.get('/health').status_code == 200
+owner = client.post('/auth/register', json={"email":"owner@test.invalid","password":"StrongPass!123","display_name":"OwnerTest"})
+player = client.post('/auth/register', json={"email":"player@test.invalid","password":"StrongPass!456","display_name":"PlayerTest"})
+assert owner.status_code == 200 and player.status_code == 200
+owner_token, player_token = owner.json()['access_token'], player.json()['access_token']
+with SessionLocal() as db:
+    row = db.scalar(select(Account).where(Account.email == 'owner@test.invalid'))
+    row.role = 'owner'
+    db.commit()
+assert client.get('/me', headers={"Authorization":"Bearer "+owner_token}).status_code == 200
+assert client.post('/wallet/transfer', headers={"Authorization":"Bearer "+owner_token}, json={"recipient_email":"player@test.invalid","amount":250,"reason":"smoke"}).status_code == 200
+assert client.post('/admin/actions', headers={"Authorization":"Bearer "+owner_token}, json={"target_account_id":2,"action":"warn","reason":"smoke test"}).status_code == 200
+assert client.get('/admin/audit', headers={"Authorization":"Bearer "+owner_token}).status_code == 200
+assert client.post('/admin/actions', headers={"Authorization":"Bearer "+player_token}, json={"target_account_id":1,"action":"ban","reason":"must fail"}).status_code == 403
+print('PASS: backend health, registration, login token, profile, wallet transfer, admin authorization and audit')
+# V11 expanded persistent roleplay and support systems
+assert client.get('/jobs').status_code == 200
+assert client.post('/jobs/accept', headers={"Authorization":"Bearer "+player_token}, json={"job_id":"delivery_driver"}).status_code == 200
+assert client.put('/player/position', headers={"Authorization":"Bearer "+player_token}, json={"x":12.5,"y":0.15,"z":-8.0,"heading":90}).status_code == 200
+ticket = client.post('/support/tickets', headers={"Authorization":"Bearer "+player_token}, json={"subject":"Need assistance","message":"I need help with a vehicle issue."})
+assert ticket.status_code == 200 and ticket.json()['status'] == 'open'
+assert len(client.get('/admin/tickets', headers={"Authorization":"Bearer "+owner_token}).json()) == 1
+assert client.patch('/admin/tickets/1', headers={"Authorization":"Bearer "+owner_token}, json={"status":"in_progress"}).status_code == 200
+assert client.post('/admin/actions', headers={"Authorization":"Bearer "+owner_token}, json={"target_account_id":2,"action":"mute","reason":"Repeated spam","duration_seconds":300}).status_code == 200
+moderation = client.get('/moderation/status', headers={"Authorization":"Bearer "+player_token})
+assert moderation.status_code == 200 and moderation.json()['muted'] is True
+with client.websocket_connect('/ws/world/main?token='+player_token) as ws:
+    hello = ws.receive_json()
+    assert hello['type'] == 'welcome'
+print('PASS: V11 jobs, saved position, support tickets, admin ticket workflow, moderation state and authenticated live-world websocket')
+# Extended V11: job payout, faction application, shops, vehicle/property ownership
+assert client.post('/jobs/start', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+from app.main import JobRun, Profile, FactionApplication
+with SessionLocal() as db:
+    run = db.scalar(select(JobRun).where(JobRun.account_id == 2))
+    run.started_at -= 40
+    profile = db.scalar(select(Profile).where(Profile.account_id == 2))
+    profile.bank = 500000
+    db.commit()
+assert client.post('/jobs/complete', headers={"Authorization":"Bearer "+player_token}, json={"run_id":run.id}).status_code == 200
+assert client.post('/factions/apply', headers={"Authorization":"Bearer "+player_token}, json={"faction_id":"police","note":"I want to join"}).status_code == 200
+apps = client.get('/admin/faction-applications', headers={"Authorization":"Bearer "+owner_token})
+assert apps.status_code == 200 and len(apps.json()) == 1
+assert client.patch('/admin/faction-applications/1', headers={"Authorization":"Bearer "+owner_token}, json={"status":"approved"}).status_code == 200
+from app.main import FactionMembership
+with SessionLocal() as db:
+    police_member=db.get(FactionMembership,2); police_member.rank=5; police_member.on_duty=True; db.commit()
+assert client.get('/shop/catalog').status_code == 200
+assert client.post('/shop/buy', headers={"Authorization":"Bearer "+player_token}, json={"item_id":"water"}).status_code == 200
+assert client.get('/inventory', headers={"Authorization":"Bearer "+player_token}).json()[0]['quantity'] == 1
+assert client.post('/vehicles/buy', headers={"Authorization":"Bearer "+player_token}, json={"item_id":"compact_sedan"}).status_code == 200
+assert len(client.get('/vehicles/mine', headers={"Authorization":"Bearer "+player_token}).json()) == 1
+assert client.post('/properties/buy', headers={"Authorization":"Bearer "+player_token}, json={"item_id":"studio_01"}).status_code == 200
+assert len(client.get('/properties/mine', headers={"Authorization":"Bearer "+player_token}).json()) == 1
+print('PASS: V11 jobs payout, faction applications, server-reviewed faction acceptance, shop inventory, vehicle purchase and property ownership')
+# Enforcement: bans block authenticated routes and live moderation notices reach connected clients
+with client.websocket_connect('/ws/world/main?token='+player_token) as ws:
+    assert ws.receive_json()['type'] == 'welcome'
+    banned = client.post('/admin/actions', headers={"Authorization":"Bearer "+owner_token}, json={"target_account_id":2,"action":"ban","reason":"test ban","duration_seconds":300})
+    assert banned.status_code == 200
+    notice = ws.receive_json()
+    assert notice['type'] == 'admin_notice' and notice['action'] == 'ban'
+assert client.get('/me', headers={"Authorization":"Bearer "+player_token}).status_code == 403
+assert client.post('/admin/actions', headers={"Authorization":"Bearer "+owner_token}, json={"target_account_id":2,"action":"unban","reason":"test unban"}).status_code == 200
+assert client.get('/me', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+print('PASS: ban enforcement, live moderation notification, and unban restoration')
+# Chat channels respect server-side mute and faction permissions
+client.post('/admin/actions', headers={"Authorization":"Bearer "+owner_token}, json={"target_account_id":2,"action":"unmute","reason":"prepare chat test"})
+assert client.post('/chat/messages', headers={"Authorization":"Bearer "+player_token}, json={"channel":"general","message":"Hello city"}).status_code == 200
+assert len(client.get('/chat/messages?channel=general', headers={"Authorization":"Bearer "+owner_token}).json()) >= 1
+assert client.post('/admin/actions', headers={"Authorization":"Bearer "+owner_token}, json={"target_account_id":2,"action":"mute","reason":"chat moderation","duration_seconds":300}).status_code == 200
+assert client.post('/chat/messages', headers={"Authorization":"Bearer "+player_token}, json={"channel":"general","message":"Muted message"}).status_code == 403
+assert client.post('/admin/actions', headers={"Authorization":"Bearer "+owner_token}, json={"target_account_id":2,"action":"unmute","reason":"mute lifted"}).status_code == 200
+assert client.post('/chat/messages', headers={"Authorization":"Bearer "+player_token}, json={"channel":"general","message":"I can speak again"}).status_code == 200
+print('PASS: persistent chat and server-side mute/unmute enforcement')
+# Verify two clients exchange live transforms through the authenticated world room
+with client.websocket_connect('/ws/world/main?token='+player_token) as player_ws:
+    with client.websocket_connect('/ws/world/main?token='+owner_token) as owner_ws:
+        assert player_ws.receive_json()['type'] == 'welcome'
+        assert owner_ws.receive_json()['type'] == 'welcome'
+        player_ws.send_json({"type":"position","x":25.0,"y":0.2,"z":-14.0,"heading":45.0})
+        update = owner_ws.receive_json()
+        for _ in range(10):
+            if update.get('type') == 'player_position' and update.get('account_id') == 2 and update.get('x') == 25.0:
+                break
+            update = owner_ws.receive_json()
+        assert update['type'] == 'player_position' and update['account_id'] == 2 and update['x'] == 25.0
+print('PASS: two authenticated clients exchange live player transforms in one world room')
+# V12: friends, emergency dispatch, court/evidence, auction, businesses, survival and furniture.
+assert client.post('/friends/request', headers={"Authorization":"Bearer "+player_token}, json={"account_id":1}).status_code == 200
+friend_rows = client.get('/friends', headers={"Authorization":"Bearer "+owner_token}).json()
+assert len(friend_rows) == 1 and friend_rows[0]['incoming'] is True
+assert client.patch('/friends/1', headers={"Authorization":"Bearer "+owner_token}, json={"decision":"accept"}).status_code == 200
+call = client.post('/dispatch/calls', headers={"Authorization":"Bearer "+player_token}, json={"service":"police","description":"Traffic accident near city hall","x":10,"y":0,"z":20})
+assert call.status_code == 200
+assert len(client.get('/dispatch/calls?service=police', headers={"Authorization":"Bearer "+player_token}).json()) == 1
+assert client.patch('/dispatch/calls/1', headers={"Authorization":"Bearer "+player_token}, json={"status":"accepted"}).status_code == 200
+# The court filing endpoint is intentionally restricted to on-duty police investigators.
+from app.main import FactionMembership, FactionMemberUnit
+with SessionLocal() as db:
+    investigator = db.get(FactionMembership, 2)
+    if investigator is None:
+        investigator = FactionMembership(account_id=2, faction_id="police", rank=5, on_duty=True)
+        db.add(investigator)
+    else:
+        investigator.faction_id = "police"
+        investigator.rank = 5
+        investigator.on_duty = True
+    investigator_unit = db.get(FactionMemberUnit, 2)
+    if investigator_unit is None:
+        investigator_unit = FactionMemberUnit(account_id=2, unit_id="investigations", assignment="investigator", mission_profile="investigations")
+        db.add(investigator_unit)
+    else:
+        investigator_unit.unit_id = "investigations"
+        investigator_unit.assignment = "investigator"
+        investigator_unit.mission_profile = "investigations"
+    db.commit()
+case = client.post('/court/cases', headers={"Authorization":"Bearer "+player_token}, json={"defendant_id":1,"charge":"Reckless driving","details":"Officer report and incident details"})
+assert case.status_code == 200
+assert client.post('/court/cases/1/evidence', headers={"Authorization":"Bearer "+player_token}, json={"evidence_type":"report","description":"Officer incident report number 001"}).status_code == 200
+assert client.patch('/admin/court/cases/1', headers={"Authorization":"Bearer "+owner_token}, json={"decision":"guilty","fine":100,"jail_seconds":60}).status_code == 200
+from app.main import OwnedVehicle, OwnedProperty, Profile
+with SessionLocal() as db:
+    player_profile = db.scalar(select(Profile).where(Profile.account_id == 2)); player_profile.bank = 5000000
+    owner_profile = db.scalar(select(Profile).where(Profile.account_id == 1)); owner_profile.bank = 5000000
+    vehicle = db.scalar(select(OwnedVehicle).where(OwnedVehicle.owner_account_id == 2))
+    prop = db.scalar(select(OwnedProperty).where(OwnedProperty.owner_account_id == 2))
+    vehicle_id, prop_id = vehicle.id, prop.id
+    db.commit()
+assert client.post(f'/properties/{prop_id}/furniture', headers={"Authorization":"Bearer "+player_token}, json={"item_id":"sofa","x":1,"y":0,"z":2,"rotation":90}).status_code == 200
+assert len(client.get(f'/properties/{prop_id}/furniture', headers={"Authorization":"Bearer "+player_token}).json()) == 1
+assert client.post('/auction/listings', headers={"Authorization":"Bearer "+player_token}, json={"item_type":"vehicle","item_id":vehicle_id,"title":"Player Sedan","start_price":1000,"buy_now_price":2000,"duration_hours":24}).status_code == 200
+assert client.post('/auction/listings/1/buy-now', headers={"Authorization":"Bearer "+owner_token}).status_code == 200
+assert len(client.get('/business/catalog').json()) >= 4
+assert client.post('/business/buy', headers={"Authorization":"Bearer "+player_token}, json={"business_id":"market_01"}).status_code == 200
+assert len(client.get('/business/mine', headers={"Authorization":"Bearer "+player_token}).json()) == 1
+assert client.get('/needs', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+needs = client.post('/needs/update', headers={"Authorization":"Bearer "+player_token}, json={"hunger_delta":-20,"thirst_delta":-30})
+assert needs.status_code == 200 and needs.json()['hunger'] <= 80 and needs.json()['thirst'] <= 70
+print('PASS: V12 friends, emergency dispatch, court evidence and verdict, auction buy-now transfer, business ownership, survival needs and property furniture')
+# V12.1: faction duty/ranks/salaries, property access control and business income.
+assert client.get('/factions/membership', headers={"Authorization":"Bearer "+player_token}).json()['member'] is True
+# End this test shift so the legacy toggle below starts the next paid shift.
+assert client.post('/factions/duty', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+assert client.post('/factions/duty', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+assert client.post('/factions/salary', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+assert client.patch('/admin/factions/rank', headers={"Authorization":"Bearer "+owner_token}, json={"account_id":2,"rank":2}).status_code == 200
+# Civilian wardrobe changes are only permitted during an approved faction leave.
+import time
+from app.main import FactionLeave
+with SessionLocal() as db:
+    now = int(time.time())
+    db.add(FactionLeave(account_id=2, faction_id="police", reason="smoke test leave", duration_hours=1,
+                        status="approved", requested_at=now, reviewed_by=1, reviewed_at=now,
+                        starts_at=now-1, ends_at=now+3600, appearance_snapshot="{}"))
+    db.commit()
+assert client.post(f'/properties/{prop_id}/access', headers={"Authorization":"Bearer "+player_token}, json={"account_id":1,"access_level":"guest"}).status_code == 200
+assert len(client.get(f'/properties/{prop_id}/access', headers={"Authorization":"Bearer "+player_token}).json()) == 1
+assert client.delete(f'/properties/{prop_id}/access/1', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+assert client.post('/business/collect', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+assert client.post('/business/withdraw', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+print('PASS: V12.1 faction duty, salary, rank management, property guest access and business income')
+# V12.2: character appearance persistence, garage/service lifecycle and consumable items.
+appearance = {"gender":"male","skin_tone":"medium","hair_style":"curly","hair_color":"brown","outfit":{"top":"jacket_02","bottom":"jeans_01","shoes":"sneakers_03"}}
+assert client.put('/character/appearance', headers={"Authorization":"Bearer "+player_token}, json=appearance).status_code == 200
+assert client.get('/character/appearance', headers={"Authorization":"Bearer "+player_token}).json()['hair_style'] == 'curly'
+with SessionLocal() as db:
+    player_profile = db.scalar(select(Profile).where(Profile.account_id == 2)); player_profile.bank = 5000000
+    player_profile.cash = 100000
+    db.commit()
+assert client.post('/vehicles/buy', headers={"Authorization":"Bearer "+player_token}, json={"item_id":"compact_sedan"}).status_code == 200
+with SessionLocal() as db:
+    fresh_vehicle = db.scalar(select(OwnedVehicle).where(OwnedVehicle.owner_account_id == 2))
+    fresh_vehicle.health = 500; fresh_vehicle.fuel = 20.0
+    fresh_vehicle_id = fresh_vehicle.id
+    db.commit()
+assert client.patch(f'/vehicles/{fresh_vehicle_id}/garage?stored=false', headers={"Authorization":"Bearer "+player_token}).status_code == 200
+assert client.post(f'/vehicles/{fresh_vehicle_id}/service', headers={"Authorization":"Bearer "+player_token}, json={"action":"repair"}).status_code == 200
+assert client.post(f'/vehicles/{fresh_vehicle_id}/service', headers={"Authorization":"Bearer "+player_token}, json={"action":"refuel"}).status_code == 200
+assert client.post('/inventory/use', headers={"Authorization":"Bearer "+player_token}, json={"item_id":"water"}).status_code == 200
+print('PASS: V12.2 appearance save, garage retrieval, vehicle repair/refuel and inventory consumption')
+# V13: licenses, player reports, gang territories and once-per-day rewards.
+license_req = client.post('/licenses/request', headers={"Authorization":"Bearer "+player_token}, json={"license_type":"car"})
+assert license_req.status_code == 200 and license_req.json()['status'] == 'pending'
+license_id = license_req.json()['id']
+assert client.patch(f'/admin/licenses/{license_id}', headers={"Authorization":"Bearer "+owner_token}, json={"status":"approved"}).status_code == 200
+assert client.get('/licenses', headers={"Authorization":"Bearer "+player_token}).json()[0]['status'] == 'approved'
+report = client.post('/player-reports', headers={"Authorization":"Bearer "+player_token}, json={"target_account_id":1,"category":"rule_break","description":"Player report test with enough details."})
+assert report.status_code == 200
+report_id = report.json()['id']
+assert client.patch(f'/admin/player-reports/{report_id}', headers={"Authorization":"Bearer "+owner_token}, json={"status":"resolved"}).status_code == 200
+territories = client.get('/gangs/territories')
+assert territories.status_code == 200 and len(territories.json()) >= 4
+territory_id = territories.json()[0]['id']
+assert client.patch(f'/admin/gangs/territories/{territory_id}', headers={"Authorization":"Bearer "+owner_token}, json={"controlling_gang":"red_family","influence":65}).status_code == 200
+reward = client.post('/rewards/daily', headers={"Authorization":"Bearer "+player_token})
+assert reward.status_code == 200 and reward.json()['reward'] >= 500
+assert client.post('/rewards/daily', headers={"Authorization":"Bearer "+player_token}).status_code == 409
+print('PASS: V13 license workflow, player reports, gang territory control and daily reward anti-repeat')

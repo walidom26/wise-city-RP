@@ -1,0 +1,37 @@
+config_version=5
+
+[application]
+config/name="WISE CITY RP"
+config/description="WISE CITY RP V47 — Arabic mobile open-world roleplay with four independent factions, Republican Guard, faction headquarters, vehicles and persistent RP backend. Original independent project; not OneState assets or source."
+run/main_scene="res://scenes/main.tscn"
+
+[autoload]
+GameCore="*res://scripts/systems/game_core.gd"
+ArmyFactionSystem="*res://scripts/systems/army_faction_system.gd"
+AccountService="*res://scripts/systems/account_service.gd"
+PhoneService="*res://scripts/systems/phone_service.gd"
+VehicleRegistry="*res://scripts/systems/vehicle_registry.gd"
+CourtService="*res://scripts/systems/court_service.gd"
+V24Service="*res://scripts/systems/v24_service.gd"
+V25AdminService="*res://scripts/systems/v25_admin_service.gd"
+V26WorldService="*res://scripts/systems/v26_world_service.gd"
+AdminService="*res://scripts/systems/admin_service.gd"
+ChatService="*res://scripts/systems/chat_service.gd"
+NetworkSession="*res://scripts/systems/network_session.gd"
+ApiClient="*res://scripts/systems/api_client.gd"
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+
+[rendering]
+
+textures/vram_compression/import_etc2_astc=true
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+textures/default_filters/use_nearest_mipmap_filter=false
+environment/defaults/default_clear_color=Color(0.42, 0.63, 0.82, 1)
+
+[physics]
+3d/default_gravity=9.8

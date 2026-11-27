@@ -1,0 +1,961 @@
+extends Node
+## REST bridge to the WISE CITY backend. Configure the public HTTPS API URL before deployment.
+signal request_finished(operation: String, success: bool, payload: Dictionary)
+signal live_player_update(account_id: int, position: Vector3, heading: float, animation_state: String)
+signal live_player_avatar(account_id: int, avatar: Dictionary)
+signal world_connection_changed(connected: bool)
+signal admin_notification(action: String, reason: String, duration_seconds: int)
+signal admin_teleport_received(position: Vector3)
+signal world_chat_received(channel: String, account_id: int, message: String)
+signal world_player_left(account_id: int)
+signal world_protocol_notice(kind: String, payload: Dictionary)
+signal multiplayer_servers_received(servers: Array)
+const CONFIG_PATH := "user://wise_city_connection.cfg"
+var api_base_url := "http://127.0.0.1:8000"
+var access_token := ""
+var _http: HTTPRequest
+var _pending_operation := ""
+var _world_socket := WebSocketPeer.new()
+var _world_room := "main"
+var _world_was_connected := false
+var _last_world_send := 0.0
+var _world_wanted := false
+var _world_retry_at := 0.0
+var _world_retry_seconds := 1.0
+var _world_seq := 0
+var _world_ping_at := 0.0
+var _world_rtt_ms := -1.0
+var _world_last_ping_nonce := ""
+var _world_last_ping_msec := 0
+var selected_server_id := "main"
+var selected_server_ws_url := ""
+var connected_server_id := ""
+var active_job_run_id := 0
+var active_v27_faction_lease_token := ""
+
+func _ready() -> void:
+    set_process(true)
+    _http = HTTPRequest.new()
+    _http.timeout = 20.0
+    add_child(_http)
+    _http.request_completed.connect(_on_request_completed)
+    _load_config()
+
+func configure_server(url: String) -> bool:
+    var clean := url.strip_edges().trim_suffix("/")
+    if not clean.begins_with("https://") and not clean.begins_with("http://"):
+        return false
+    api_base_url = clean
+    _save_config()
+    return true
+
+func register_account(email: String, password: String, display_name: String) -> Error:
+    return _send("register", "/auth/register", HTTPClient.METHOD_POST, {"email":email,"password":password,"display_name":display_name}, false)
+
+func login(email: String, password: String) -> Error:
+    return _send("login", "/auth/login", HTTPClient.METHOD_POST, {"email":email,"password":password}, false)
+
+func fetch_profile() -> Error:
+    return _send("profile", "/me", HTTPClient.METHOD_GET, {}, true)
+
+func transfer_bank(recipient_email: String, amount: int, reason: String = "Player transfer") -> Error:
+    if amount <= 0:
+        return ERR_INVALID_PARAMETER
+    return _send("transfer", "/wallet/transfer", HTTPClient.METHOD_POST, {"recipient_email":recipient_email,"amount":amount,"reason":reason}, true)
+
+func save_player_position(position: Vector3, heading: float) -> Error:
+    return _send("save_position", "/player/position", HTTPClient.METHOD_PUT, {"x":position.x,"y":position.y,"z":position.z,"heading":heading}, true)
+
+func fetch_jobs() -> Error:
+    return _send("jobs", "/jobs", HTTPClient.METHOD_GET, {}, false)
+
+func accept_job(job_id: String) -> Error:
+    return _send("accept_job", "/jobs/accept", HTTPClient.METHOD_POST, {"job_id":job_id}, true)
+
+func start_job() -> Error:
+    return _send("start_job", "/jobs/start", HTTPClient.METHOD_POST, {}, true)
+
+func complete_job() -> Error:
+    if active_job_run_id <= 0: return ERR_DOES_NOT_EXIST
+    return _send("complete_job", "/jobs/complete", HTTPClient.METHOD_POST, {"run_id":active_job_run_id}, true)
+
+func apply_to_faction(faction_id: String, note: String = "") -> Error:
+    return _send("faction_apply", "/factions/apply", HTTPClient.METHOD_POST, {"faction_id":faction_id,"note":note}, true)
+
+func fetch_admin_faction_applications() -> Error:
+    return _send("admin_faction_applications", "/admin/faction-applications", HTTPClient.METHOD_GET, {}, true)
+
+func review_admin_faction_application(application_id: int, status: String) -> Error:
+    if application_id <= 0 or not status in ["approved", "rejected"]: return ERR_INVALID_PARAMETER
+    return _send("admin_faction_application_review", "/admin/faction-applications/" + str(application_id), HTTPClient.METHOD_PATCH, {"status":status}, true)
+
+func fetch_v23_faction_catalog() -> Error:
+    return _send("v23_faction_catalog", "/v23/factions/catalog", HTTPClient.METHOD_GET, {}, false)
+
+func fetch_v27_faction_tasks() -> Error:
+    return _send("v27_faction_tasks", "/v27/factions/tasks", HTTPClient.METHOD_GET, {}, true)
+
+func claim_v27_faction_task(task_id: int) -> Error:
+    if task_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("v27_faction_task_claim", "/v27/factions/tasks/claim", HTTPClient.METHOD_POST, {"task_id":task_id}, true)
+
+func complete_v27_faction_task(task_id: int, report: String) -> Error:
+    if task_id <= 0 or report.strip_edges().length() < 5: return ERR_INVALID_PARAMETER
+    return _send("v27_faction_task_complete", "/v27/factions/tasks/complete", HTTPClient.METHOD_POST, {"task_id":task_id,"report":report.strip_edges()}, true)
+
+func start_v27_faction_duty() -> Error:
+    return _send("v27_faction_duty_start", "/v27/factions/duty/start", HTTPClient.METHOD_POST, {}, true)
+
+func end_v27_faction_duty() -> Error:
+    return _send("v27_faction_duty_end", "/v27/factions/duty/end", HTTPClient.METHOD_POST, {}, true)
+
+func fetch_v27_faction_duty_status() -> Error:
+    return _send("v27_faction_duty_status", "/v27/factions/duty/status", HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v27_faction_roster() -> Error:
+    return _send("v27_faction_roster", "/v27/factions/roster", HTTPClient.METHOD_GET, {}, true)
+
+func set_v27_faction_member_rank(account_id: int, rank: int) -> Error:
+    if account_id <= 0 or rank < 1 or rank > 20: return ERR_INVALID_PARAMETER
+    return _send("v27_faction_rank_update", "/v27/factions/members/rank", HTTPClient.METHOD_PATCH, {"account_id":account_id,"rank":rank}, true)
+
+func set_v27_faction_member_unit(account_id: int, unit_id: String) -> Error:
+    if account_id <= 0 or unit_id.strip_edges().is_empty(): return ERR_INVALID_PARAMETER
+    return _send("v27_faction_unit_update", "/v27/factions/members/unit", HTTPClient.METHOD_PATCH, {"account_id":account_id,"unit_id":unit_id.strip_edges()}, true)
+
+func dismiss_v27_faction_member(account_id: int, reason: String) -> Error:
+    var clean_reason := reason.strip_edges()
+    if account_id <= 0 or clean_reason.length() < 5 or clean_reason.length() > 300: return ERR_INVALID_PARAMETER
+    return _send("v28_faction_member_dismiss", "/v27/factions/members/dismiss", HTTPClient.METHOD_POST, {"account_id":account_id,"reason":clean_reason}, true)
+
+func fetch_v27_faction_catalog() -> Error:
+    return _send("v27_faction_catalog", "/v27/factions/catalog", HTTPClient.METHOD_GET, {}, false)
+
+func fetch_v40_faction_catalog() -> Error:
+    return _send("v40_faction_catalog", "/v40/factions/catalog", HTTPClient.METHOD_GET, {}, false)
+
+func fetch_v40_faction_profile() -> Error:
+    return _send("v40_faction_profile", "/v40/factions/profile", HTTPClient.METHOD_GET, {}, true)
+
+func appoint_v40_faction_member(account_id: int, rank: int, unit_id: String, reason: String, assignment: String = "", mission_profile: String = "standard") -> Error:
+    var clean_unit := unit_id.strip_edges()
+    var clean_reason := reason.strip_edges()
+    if account_id <= 0 or rank < 1 or rank > 18 or clean_unit.is_empty() or clean_reason.length() < 5 or clean_reason.length() > 300:
+        return ERR_INVALID_PARAMETER
+    return _send("v40_faction_appoint", "/v40/factions/members/appoint", HTTPClient.METHOD_POST, {"account_id":account_id,"rank":rank,"unit_id":clean_unit,"assignment":assignment.strip_edges(),"mission_profile":mission_profile.strip_edges(),"reason":clean_reason}, true)
+
+func refresh_v40_official_uniform(force: bool = false) -> Error:
+    return _send("v40_uniform_refresh", "/v40/factions/uniform/refresh", HTTPClient.METHOD_POST, {"force":force}, true)
+
+func fetch_v40_faction_records(limit: int = 100) -> Error:
+    return _send("v40_faction_records", "/v40/factions/records?limit=" + str(clampi(limit,1,200)), HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v27_faction_facilities() -> Error:
+    return _send("v27_faction_facilities", "/v27/factions/facilities", HTTPClient.METHOD_GET, {}, false)
+
+func check_v27_faction_room_access(faction_id: String, room_id: String) -> Error:
+    var allowed_factions := ["police", "army", "republican_guard", "ems", "government", "mechanic", "taxi", "media", "gang"]
+    var clean_room := room_id.strip_edges()
+    if not faction_id in allowed_factions or clean_room.is_empty() or clean_room.length() > 48: return ERR_INVALID_PARAMETER
+    return _send("v27_faction_room_access", "/v27/factions/rooms/access", HTTPClient.METHOD_POST, {"faction_id":faction_id,"room_id":clean_room}, true)
+
+func fetch_v27_faction_facility(faction_id: String) -> Error:
+    if not faction_id in ["police", "army", "republican_guard", "ems", "government", "mechanic", "taxi", "media", "gang"]: return ERR_INVALID_PARAMETER
+    return _send("v27_faction_facility", "/v27/factions/facility/" + faction_id, HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v27_faction_fleet() -> Error:
+    return _send("v27_faction_fleet", "/v27/factions/fleet", HTTPClient.METHOD_GET, {}, true)
+
+func checkout_v27_faction_vehicle(model_id: String) -> Error:
+    if model_id.strip_edges().is_empty(): return ERR_INVALID_PARAMETER
+    return _send("v27_faction_vehicle_checkout", "/v27/factions/vehicles/checkout", HTTPClient.METHOD_POST, {"model_id":model_id.strip_edges()}, true)
+
+func return_v27_faction_vehicle() -> Error:
+    if active_v27_faction_lease_token.length() < 32: return ERR_DOES_NOT_EXIST
+    return _send("v27_faction_vehicle_return", "/v27/factions/vehicles/return", HTTPClient.METHOD_POST, {"lease_token":active_v27_faction_lease_token}, true)
+
+func fetch_v27_faction_animation_catalog() -> Error:
+    return _send("v27_faction_animation_catalog", "/v27/factions/animation-catalog", HTTPClient.METHOD_GET, {}, false)
+
+func fetch_v23_faction_overview() -> Error:
+    return _send("v23_faction_overview", "/v23/factions/overview", HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v23_training_exam(course_id: String) -> Error:
+    return _send("v23_training_exam", "/v23/factions/training/" + course_id.uri_encode(), HTTPClient.METHOD_GET, {}, true)
+
+func submit_v23_training_exam(course_id: String, answers: Dictionary) -> Error:
+    return _send("v23_training_submit", "/v23/factions/training/" + course_id.uri_encode() + "/submit", HTTPClient.METHOD_POST, {"answers":answers}, true)
+
+func fetch_v23_police_equipment_catalog() -> Error:
+    return _send("v23_police_equipment_catalog", "/v23/police/equipment/catalog", HTTPClient.METHOD_GET, {}, true)
+
+func purchase_v23_police_equipment(item_id: String) -> Error:
+    if not item_id in ["radio", "body_armor", "service_pistol", "taser", "swat_carbine"]: return ERR_INVALID_PARAMETER
+    return _send("v23_police_equipment_purchase", "/v23/police/equipment/purchase", HTTPClient.METHOD_POST, {"item_id":item_id,"quantity":1}, true)
+
+func issue_v23_police_equipment(item_id: String, quantity: int = 1) -> Error:
+    if not item_id in ["radio", "body_armor", "service_pistol", "taser", "swat_carbine"] or quantity < 1 or quantity > 5: return ERR_INVALID_PARAMETER
+    return _send("v23_police_equipment_issue", "/v23/police/equipment/issue", HTTPClient.METHOD_POST, {"item_id":item_id,"quantity":quantity}, true)
+
+func return_v23_police_equipment(item_id: String) -> Error:
+    if not item_id in ["radio", "body_armor", "service_pistol", "taser", "swat_carbine"]: return ERR_INVALID_PARAMETER
+    return _send("v23_police_equipment_return", "/v23/police/equipment/return", HTTPClient.METHOD_POST, {"item_id":item_id,"quantity":1}, true)
+
+func fetch_v23_police_points() -> Error:
+    return _send("v23_police_points", "/v23/police/points", HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v23_police_warrants() -> Error:
+    return _send("v23_police_warrants", "/v23/police/warrants", HTTPClient.METHOD_GET, {}, true)
+
+func manage_v23_police_warrant(target_account_id: int, reason: String, severity: int = 1, action: String = "issue") -> Error:
+    var clean := reason.strip_edges()
+    if target_account_id <= 0 or clean.length() < 5 or clean.length() > 500 or severity < 1 or severity > 5 or not action in ["issue", "close"]: return ERR_INVALID_PARAMETER
+    return _send("v23_police_warrant", "/v23/police/warrants", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"reason":clean,"severity":severity,"action":action}, true)
+
+func fetch_v23_police_custody_self() -> Error:
+    return _send("v23_police_custody_self", "/v23/police/custody/me", HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v23_police_custody_roster() -> Error:
+    return _send("v23_police_custody_roster", "/v23/police/custody", HTTPClient.METHOD_GET, {}, true)
+
+func book_v23_police_custody(target_account_id: int, reason: String, duration_seconds: int) -> Error:
+    var clean := reason.strip_edges()
+    if target_account_id <= 0 or clean.length() < 5 or clean.length() > 500 or duration_seconds < 60 or duration_seconds > 86400: return ERR_INVALID_PARAMETER
+    return _send("v23_police_custody_book", "/v23/police/custody", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"reason":clean,"duration_seconds":duration_seconds}, true)
+
+func surrender_v23_police_custody() -> Error:
+    return _send("v23_police_custody_surrender", "/v23/police/custody/surrender", HTTPClient.METHOD_POST, {}, true)
+
+func release_v23_police_custody(target_account_id: int) -> Error:
+    if target_account_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("v23_police_custody_release", "/v23/police/custody/%d/release" % target_account_id, HTTPClient.METHOD_POST, {}, true)
+
+func perform_v23_police_action(action: String, target_account_id: int = 0, details: String = "") -> Error:
+    var payload := {"action":action,"details":details}
+    if target_account_id > 0: payload["target_account_id"] = target_account_id
+    return _send("v23_police_action", "/v23/police/actions", HTTPClient.METHOD_POST, payload, true)
+
+func issue_v23_police_fine(target_account_id: int, reason: String, amount: int) -> Error:
+    if target_account_id <= 0 or reason.strip_edges().length() < 5 or amount <= 0:
+        return ERR_INVALID_PARAMETER
+    return _send("v23_police_fine", "/police/fines", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"reason":reason,"amount":amount}, true)
+
+func fetch_v23_faction_records(limit: int = 50) -> Error:
+    return _send("v23_faction_records", "/v23/factions/records?limit=" + str(clampi(limit,1,100)), HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v23_army_base_access() -> Error:
+    return _send("v23_army_base", "/v23/army/base/access", HTTPClient.METHOD_GET, {}, true)
+
+func create_v23_army_mission(mission_id: String, summary: String) -> Error:
+    return _send("v23_army_mission", "/v23/army/missions", HTTPClient.METHOD_POST, {"mission_id":mission_id,"summary":summary}, true)
+
+func fetch_v23_armory() -> Error:
+    return _send("v23_armory", "/v23/army/armory", HTTPClient.METHOD_GET, {}, true)
+
+func change_v23_armory(item_id: String, quantity: int, action: String) -> Error:
+    return _send("v23_armory_change", "/v23/army/armory", HTTPClient.METHOD_POST, {"item_id":item_id,"quantity":quantity,"action":action}, true)
+
+func fetch_v23_guard_headquarters() -> Error:
+    return _send("v23_guard_hq", "/v23/guard/headquarters", HTTPClient.METHOD_GET, {}, true)
+
+func create_v23_guard_permit(floor: int, room_id: String, visitor_account_id: int, reason: String) -> Error:
+    var payload := {"floor":floor,"room_id":room_id,"reason":reason}
+    if visitor_account_id > 0: payload["visitor_account_id"] = visitor_account_id
+    return _send("v23_guard_permit", "/v23/guard/entry-permits", HTTPClient.METHOD_POST, payload, true)
+
+func create_v23_guard_mission(action: String, target_account_id: int = 0, details: String = "") -> Error:
+    var payload := {"action":action,"details":details}
+    if target_account_id > 0: payload["target_account_id"] = target_account_id
+    return _send("v23_guard_mission", "/v23/guard/missions", HTTPClient.METHOD_POST, payload, true)
+
+func fetch_v23_hospital_facilities() -> Error:
+    return _send("v23_hospital_facilities", "/v23/hospital/facilities", HTTPClient.METHOD_GET, {}, false)
+
+func create_v23_ems_intake(target_account_id: int, symptoms: String, triage: String = "routine") -> Error:
+    return _send("v23_ems_intake", "/v23/ems/intake", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"symptoms":symptoms,"triage":triage}, true)
+
+func treat_v23_ems_patient(target_account_id: int, details: String = "") -> Error:
+    return _send("v23_ems_treat", "/v23/ems/treat", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"details":details}, true)
+
+func revive_v23_ems_patient(target_account_id: int, details: String = "") -> Error:
+    return _send("v23_ems_revive", "/v23/ems/revive", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"details":details}, true)
+
+func transport_v23_ems_patient(target_account_id: int, details: String = "") -> Error:
+    return _send("v23_ems_transport", "/v23/ems/transport", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"details":details}, true)
+
+func buy_shop_item(item_id: String) -> Error:
+    return _send("shop_buy", "/shop/buy", HTTPClient.METHOD_POST, {"item_id":item_id}, true)
+
+func buy_vehicle(model_id: String) -> Error:
+    return _send("vehicle_buy", "/vehicles/buy", HTTPClient.METHOD_POST, {"item_id":model_id}, true)
+
+func buy_property(property_id: String) -> Error:
+    return _send("property_buy", "/properties/buy", HTTPClient.METHOD_POST, {"item_id":property_id}, true)
+
+func send_chat(channel: String, message: String, recipient_account_id: int = 0) -> Error:
+    var payload := {"channel":channel,"message":message}
+    if recipient_account_id > 0: payload["recipient_account_id"] = recipient_account_id
+    return _send("chat_send", "/chat/messages", HTTPClient.METHOD_POST, payload, true)
+
+func fetch_chat(channel: String = "general") -> Error:
+    return _send("chat_fetch", "/chat/messages?channel=" + channel.uri_encode(), HTTPClient.METHOD_GET, {}, true)
+
+func create_support_ticket(subject: String, message: String) -> Error:
+    return _send("support_ticket", "/support/tickets", HTTPClient.METHOD_POST, {"subject":subject,"message":message}, true)
+
+func fetch_admin_tickets() -> Error:
+    return _send("admin_tickets", "/admin/tickets", HTTPClient.METHOD_GET, {}, true)
+
+func update_support_ticket(ticket_id: int, status: String) -> Error:
+    return _send("update_ticket", "/admin/tickets/" + str(ticket_id), HTTPClient.METHOD_PATCH, {"status":status}, true)
+
+func request_friend(account_id: int) -> Error:
+    return _send("friend_request", "/friends/request", HTTPClient.METHOD_POST, {"account_id":account_id}, true)
+
+func fetch_friends() -> Error:
+    return _send("friends", "/friends", HTTPClient.METHOD_GET, {}, true)
+
+func review_friend_request(request_id: int, accept: bool) -> Error:
+    return _send("friend_review", "/friends/" + str(request_id), HTTPClient.METHOD_PATCH, {"decision":"accept" if accept else "reject"}, true)
+
+func create_dispatch_call(service: String, description: String, position: Vector3) -> Error:
+    return _send("dispatch_create", "/dispatch/calls", HTTPClient.METHOD_POST, {"service":service,"description":description,"x":position.x,"y":position.y,"z":position.z}, true)
+
+func fetch_dispatch_calls(service: String) -> Error:
+    return _send("dispatch_list", "/dispatch/calls?service=" + service.uri_encode(), HTTPClient.METHOD_GET, {}, true)
+
+func update_dispatch_call(call_id: int, status: String) -> Error:
+    return _send("dispatch_update", "/dispatch/calls/" + str(call_id), HTTPClient.METHOD_PATCH, {"status":status}, true)
+
+func file_court_case(defendant_id: int, charge: String, details: String) -> Error:
+    return _send("court_file", "/court/cases", HTTPClient.METHOD_POST, {"defendant_id":defendant_id,"charge":charge,"details":details}, true)
+
+func submit_case_evidence(case_id: int, evidence_type: String, description: String) -> Error:
+    return _send("court_evidence", "/court/cases/" + str(case_id) + "/evidence", HTTPClient.METHOD_POST, {"evidence_type":evidence_type,"description":description}, true)
+
+func fetch_court_cases() -> Error:
+    return _send("court_cases", "/court/cases", HTTPClient.METHOD_GET, {}, true)
+
+func create_auction(item_type: String, item_id: int, title: String, start_price: int, buy_now_price: int = 0, duration_hours: int = 24) -> Error:
+    return _send("auction_create", "/auction/listings", HTTPClient.METHOD_POST, {"item_type":item_type,"item_id":item_id,"title":title,"start_price":start_price,"buy_now_price":buy_now_price,"duration_hours":duration_hours}, true)
+
+func fetch_auctions() -> Error:
+    return _send("auction_list", "/auction/listings", HTTPClient.METHOD_GET, {}, false)
+
+func bid_auction(listing_id: int, amount: int) -> Error:
+    return _send("auction_bid", "/auction/listings/" + str(listing_id) + "/bid", HTTPClient.METHOD_POST, {"amount":amount}, true)
+
+func buy_auction_now(listing_id: int) -> Error:
+    return _send("auction_buy_now", "/auction/listings/" + str(listing_id) + "/buy-now", HTTPClient.METHOD_POST, {}, true)
+
+func buy_business(business_id: String) -> Error:
+    return _send("business_buy", "/business/buy", HTTPClient.METHOD_POST, {"business_id":business_id}, true)
+
+func fetch_my_businesses() -> Error:
+    return _send("business_mine", "/business/mine", HTTPClient.METHOD_GET, {}, true)
+
+func fetch_needs() -> Error:
+    return _send("needs", "/needs", HTTPClient.METHOD_GET, {}, true)
+
+func update_needs(hunger_delta: int, thirst_delta: int) -> Error:
+    return _send("needs_update", "/needs/update", HTTPClient.METHOD_POST, {"hunger_delta":hunger_delta,"thirst_delta":thirst_delta}, true)
+
+func place_property_furniture(property_id: int, item_id: String, position: Vector3, rotation: float = 0.0) -> Error:
+    return _send("furniture_place", "/properties/" + str(property_id) + "/furniture", HTTPClient.METHOD_POST, {"item_id":item_id,"x":position.x,"y":position.y,"z":position.z,"rotation":rotation}, true)
+
+func fetch_property_furniture(property_id: int) -> Error:
+    return _send("furniture_list", "/properties/" + str(property_id) + "/furniture", HTTPClient.METHOD_GET, {}, true)
+
+func toggle_faction_duty() -> Error:
+    return _send("faction_duty", "/factions/duty", HTTPClient.METHOD_POST, {}, true)
+
+func fetch_faction_membership() -> Error:
+    return _send("faction_membership", "/factions/membership", HTTPClient.METHOD_GET, {}, true)
+
+func request_faction_leave(reason: String, duration_hours: int = 24) -> Error:
+    if reason.strip_edges().length() < 5 or duration_hours < 1 or duration_hours > 336:
+        return ERR_INVALID_PARAMETER
+    return _send("faction_leave_request", "/factions/leave/request", HTTPClient.METHOD_POST, {"reason":reason.strip_edges(),"duration_hours":duration_hours}, true)
+
+func fetch_faction_leave_status() -> Error:
+    return _send("faction_leave_status", "/factions/leave", HTTPClient.METHOD_GET, {}, true)
+
+func fetch_pending_faction_leaves() -> Error:
+    return _send("faction_leave_pending", "/factions/leave/pending", HTTPClient.METHOD_GET, {}, true)
+
+func review_faction_leave(leave_id: int, decision: String) -> Error:
+    if leave_id <= 0 or decision not in ["approve", "reject"]:
+        return ERR_INVALID_PARAMETER
+    return _send("faction_leave_review", "/factions/leave/" + str(leave_id) + "/review", HTTPClient.METHOD_POST, {"decision":decision}, true)
+
+func fetch_faction_capabilities() -> Error:
+    return _send("faction_capabilities", "/factions/capabilities", HTTPClient.METHOD_GET, {}, true)
+
+func authorize_faction_action(action_key: String, target_account_id: int = 0, details: String = "") -> Error:
+    var payload := {"action_key":action_key,"details":details}
+    if target_account_id > 0: payload["target_account_id"] = target_account_id
+    return _send("faction_authorize", "/factions/authorize", HTTPClient.METHOD_POST, payload, true)
+
+func fetch_guard_headquarters_access() -> Error:
+    return _send("guard_hq_access", "/republican-guard/headquarters/access", HTTPClient.METHOD_GET, {}, true)
+
+func grant_guard_vehicle_permit(account_id: int, vehicle_class: String, duration_hours: int = 24) -> Error:
+    return _send("guard_vehicle_permit", "/republican-guard/vehicle-permits", HTTPClient.METHOD_POST, {"account_id":account_id,"vehicle_class":vehicle_class,"duration_hours":duration_hours}, true)
+
+func fetch_guard_vehicle_permits() -> Error:
+    return _send("guard_vehicle_permits", "/republican-guard/vehicle-permits", HTTPClient.METHOD_GET, {}, true)
+
+func set_admin_faction_rank(account_id: int, rank: int) -> Error:
+    return _send("admin_faction_rank", "/admin/factions/rank", HTTPClient.METHOD_PATCH, {"account_id":account_id,"rank":rank}, true)
+
+func fetch_admin_faction_members(faction_id: String) -> Error:
+    return _send("admin_faction_members", "/admin/factions/members?faction_id=" + faction_id.uri_encode(), HTTPClient.METHOD_GET, {}, true)
+
+func assign_admin_faction_unit(account_id: int, unit_id: String) -> Error:
+    return _send("admin_faction_unit", "/admin/factions/unit", HTTPClient.METHOD_POST, {"account_id":account_id,"unit_id":unit_id}, true)
+
+func fetch_faction_action_log(limit: int = 50) -> Error:
+    return _send("faction_action_log", "/factions/actions/log?limit=" + str(clampi(limit,1,100)), HTTPClient.METHOD_GET, {}, true)
+
+func claim_faction_salary() -> Error:
+    return _send("faction_salary", "/factions/salary", HTTPClient.METHOD_POST, {}, true)
+
+func grant_property_access(property_id: int, account_id: int, access_level: String = "guest") -> Error:
+    return _send("property_access_grant", "/properties/" + str(property_id) + "/access", HTTPClient.METHOD_POST, {"account_id":account_id,"access_level":access_level}, true)
+
+func revoke_property_access(property_id: int, account_id: int) -> Error:
+    return _send("property_access_revoke", "/properties/" + str(property_id) + "/access/" + str(account_id), HTTPClient.METHOD_DELETE, {}, true)
+
+func collect_business_income() -> Error:
+    return _send("business_collect", "/business/collect", HTTPClient.METHOD_POST, {}, true)
+
+func withdraw_business_income() -> Error:
+    return _send("business_withdraw", "/business/withdraw", HTTPClient.METHOD_POST, {}, true)
+
+func cancel_auction(listing_id: int) -> Error:
+    return _send("auction_cancel", "/auction/listings/" + str(listing_id) + "/cancel", HTTPClient.METHOD_POST, {}, true)
+
+func fetch_character_appearance() -> Error:
+    return _send("appearance_fetch", "/character/appearance", HTTPClient.METHOD_GET, {}, true)
+
+func save_character_appearance(gender: String, skin_tone: String, hair_style: String, hair_color: String, outfit: Dictionary) -> Error:
+    return _send("appearance_save", "/character/appearance", HTTPClient.METHOD_PUT, {"gender":gender,"skin_tone":skin_tone,"hair_style":hair_style,"hair_color":hair_color,"outfit":outfit}, true)
+
+func set_vehicle_garage(vehicle_id: int, stored: bool) -> Error:
+    return _send("vehicle_garage", "/vehicles/" + str(vehicle_id) + "/garage?stored=" + str(stored).to_lower(), HTTPClient.METHOD_PATCH, {}, true)
+
+func service_vehicle(vehicle_id: int, action: String) -> Error:
+    return _send("vehicle_service", "/vehicles/" + str(vehicle_id) + "/service", HTTPClient.METHOD_POST, {"action":action}, true)
+func fetch_vehicle_catalog() -> Error:
+    return _send("vehicle_catalog", "/vehicles/catalog", HTTPClient.METHOD_GET, {}, false)
+func fetch_my_vehicles() -> Error:
+    return _send("vehicle_mine", "/vehicles/mine", HTTPClient.METHOD_GET, {}, true)
+func spawn_owned_vehicle(vehicle_id: int) -> Error:
+    if vehicle_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_spawn", "/vehicles/%d/spawn" % vehicle_id, HTTPClient.METHOD_POST, {}, true)
+func save_owned_vehicle_state(vehicle_id: int, lease_token: String, position: Vector3, heading: float, speed_mps: float) -> Error:
+    if vehicle_id <= 0 or lease_token.length() < 32: return ERR_INVALID_PARAMETER
+    return _send("vehicle_state", "/vehicles/%d/state" % vehicle_id, HTTPClient.METHOD_POST, {"lease_token":lease_token,"x":position.x,"y":position.y,"z":position.z,"heading":heading,"speed":speed_mps}, true)
+func report_vehicle_damage(vehicle_id: int, lease_token: String, damage: int, impact_speed: float) -> Error:
+    if vehicle_id <= 0 or lease_token.length() < 32 or damage <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_damage", "/vehicles/%d/damage" % vehicle_id, HTTPClient.METHOD_POST, {"lease_token":lease_token,"damage":damage,"impact_speed":impact_speed}, true)
+func store_owned_vehicle(vehicle_id: int, lease_token: String) -> Error:
+    if vehicle_id <= 0 or lease_token.length() < 32: return ERR_INVALID_PARAMETER
+    return _send("vehicle_store", "/vehicles/%d/store" % vehicle_id, HTTPClient.METHOD_POST, {"lease_token":lease_token}, true)
+func set_owned_vehicle_lock(vehicle_id: int, locked: bool) -> Error:
+    if vehicle_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_lock", "/vehicles/%d/lock" % vehicle_id, HTTPClient.METHOD_PATCH, {"locked":locked}, true)
+func customize_owned_vehicle(vehicle_id: int, options: Dictionary) -> Error:
+    if vehicle_id <= 0 or options.is_empty(): return ERR_INVALID_PARAMETER
+    return _send("vehicle_custom", "/vehicles/%d/customize" % vehicle_id, HTTPClient.METHOD_PATCH, options, true)
+func upgrade_owned_vehicle(vehicle_id: int, upgrade: String) -> Error:
+    if vehicle_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_upgrade", "/vehicles/%d/upgrade" % vehicle_id, HTTPClient.METHOD_POST, {"upgrade":upgrade}, true)
+func insure_owned_vehicle(vehicle_id: int, action: String) -> Error:
+    if vehicle_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_insurance", "/vehicles/%d/insurance" % vehicle_id, HTTPClient.METHOD_POST, {"action":action}, true)
+func create_vehicle_sale_offer(vehicle_id: int, buyer_account_id: int, price: int) -> Error:
+    if vehicle_id <= 0 or buyer_account_id <= 0 or price <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_sale_offer", "/vehicles/%d/sale-offers" % vehicle_id, HTTPClient.METHOD_POST, {"buyer_account_id":buyer_account_id,"price":price}, true)
+func fetch_vehicle_sale_offers() -> Error:
+    return _send("vehicle_sale_offers", "/vehicles/sale-offers", HTTPClient.METHOD_GET, {}, true)
+func confirm_vehicle_sale_offer(offer_id: int) -> Error:
+    if offer_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_sale_confirm", "/vehicles/sale-offers/%d/confirm" % offer_id, HTTPClient.METHOD_POST, {}, true)
+func cancel_vehicle_sale_offer(offer_id: int) -> Error:
+    if offer_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("vehicle_sale_cancel", "/vehicles/sale-offers/%d/cancel" % offer_id, HTTPClient.METHOD_POST, {}, true)
+func fetch_faction_vehicle_garage() -> Error:
+    return _send("faction_vehicle_garage", "/factions/garage", HTTPClient.METHOD_GET, {}, true)
+func dispatch_faction_vehicle(model_id: String) -> Error:
+    return _send("faction_vehicle_dispatch", "/factions/garage/dispatch", HTTPClient.METHOD_POST, {"model_id":model_id}, true)
+func return_faction_vehicle(lease_token: String) -> Error:
+    if lease_token.length() < 32: return ERR_INVALID_PARAMETER
+    return _send("faction_vehicle_return", "/factions/garage/return", HTTPClient.METHOD_POST, {"lease_token":lease_token}, true)
+func use_inventory_item(item_id: String) -> Error:
+    return _send("inventory_use", "/inventory/use", HTTPClient.METHOD_POST, {"item_id":item_id}, true)
+
+func request_driving_license(license_type: String) -> Error:
+    return _send("license_request", "/licenses/request", HTTPClient.METHOD_POST, {"license_type":license_type}, true)
+
+func fetch_my_licenses() -> Error:
+    return _send("licenses", "/licenses", HTTPClient.METHOD_GET, {}, true)
+
+func submit_player_report(target_account_id: int, category: String, description: String) -> Error:
+    return _send("player_report", "/player-reports", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"category":category,"description":description}, true)
+
+func fetch_gang_territories() -> Error:
+    return _send("gang_territories", "/gangs/territories", HTTPClient.METHOD_GET, {}, false)
+
+func claim_daily_reward() -> Error:
+    return _send("daily_reward", "/rewards/daily", HTTPClient.METHOD_POST, {}, true)
+
+func fetch_admin_player_reports() -> Error:
+    return _send("admin_player_reports", "/admin/player-reports", HTTPClient.METHOD_GET, {}, true)
+
+func review_admin_player_report(report_id: int, status: String) -> Error:
+    return _send("admin_report_review", "/admin/player-reports/" + str(report_id), HTTPClient.METHOD_PATCH, {"status":status}, true)
+
+func fetch_admin_license_requests() -> Error:
+    return _send("admin_licenses", "/admin/licenses", HTTPClient.METHOD_GET, {}, true)
+
+func review_license_request(license_id: int, status: String) -> Error:
+    return _send("admin_license_review", "/admin/licenses/" + str(license_id), HTTPClient.METHOD_PATCH, {"status":status}, true)
+
+func start_world_session(room: String = "main") -> Error:
+    if access_token.is_empty(): return ERR_UNAUTHORIZED
+    _world_room = room.strip_edges().substr(0, 40)
+    if _world_room.is_empty(): _world_room = "main"
+    _world_wanted = true
+    _world_retry_seconds = 1.0
+    return _connect_world()
+
+func fetch_multiplayer_servers() -> Error:
+    return _send("multiplayer_servers", "/multiplayer/servers", HTTPClient.METHOD_GET, {}, true)
+
+func select_multiplayer_server(server_id: String, ws_url: String = "") -> bool:
+    var clean_id := server_id.strip_edges().substr(0, 40)
+    var clean_ws := ws_url.strip_edges().trim_suffix("/")
+    if clean_id.is_empty(): return false
+    if not clean_ws.is_empty() and not (clean_ws.begins_with("wss://") or clean_ws.begins_with("ws://")):
+        return false
+    selected_server_id = clean_id
+    selected_server_ws_url = clean_ws
+    _save_config()
+    return true
+
+func _connect_world() -> Error:
+    if not _world_wanted or access_token.is_empty(): return ERR_UNAUTHORIZED
+    _world_socket = WebSocketPeer.new()
+    _world_seq = 0
+    var ws_url := selected_server_ws_url
+    if ws_url.is_empty():
+        ws_url = api_base_url.replace("https://", "wss://").replace("http://", "ws://")
+    _world_socket.handshake_headers = PackedStringArray(["Authorization: Bearer " + access_token])
+    var err := _world_socket.connect_to_url(ws_url + "/ws/world/" + _world_room.uri_encode())
+    if err != OK:
+        _world_retry_at = Time.get_ticks_msec()/1000.0 + _world_retry_seconds
+        _world_retry_seconds = minf(_world_retry_seconds*2.0, 30.0)
+    return err
+
+func stop_world_session() -> void:
+    _world_wanted = false
+    _world_retry_at = 0.0
+    if _world_socket.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+        _world_socket.close(1000, "client leaving")
+    _set_status_world(false)
+
+func send_world_position(position: Vector3, heading: float) -> void:
+    if _world_socket.get_ready_state() != WebSocketPeer.STATE_OPEN: return
+    var now := Time.get_ticks_msec() / 1000.0
+    if now - _last_world_send < 0.05: return
+    _last_world_send = now
+    _world_seq += 1
+    _world_socket.send_text(JSON.stringify({"type":"pose","seq":_world_seq,"x":position.x,"y":position.y,"z":position.z,"heading":heading,"rtt_ms":_world_rtt_ms}))
+
+func send_world_input(axis: Vector2, running: bool, animation_state: String = "") -> void:
+    if _world_socket.get_ready_state() != WebSocketPeer.STATE_OPEN: return
+    var now := Time.get_ticks_msec() / 1000.0
+    if now - _last_world_send < 0.05: return
+    _last_world_send = now
+    _world_seq += 1
+    var bounded := axis.limit_length(1.0)
+    var state := animation_state.strip_edges().to_lower()
+    if state not in ["idle", "walk", "run", "sit", "stand", "interact", "work", "combat", "fall", "down"]:
+        state = "run" if running and bounded.length() > 0.01 else ("walk" if bounded.length() > 0.01 else "idle")
+    _world_socket.send_text(JSON.stringify({"type":"input","seq":_world_seq,"x":bounded.x,"z":bounded.y,"run":running,"animation_state":state}))
+
+func send_world_chat(channel: String, message: String, target_account_id: int = 0) -> Error:
+    if _world_socket.get_ready_state() != WebSocketPeer.STATE_OPEN: return ERR_UNAVAILABLE
+    var allowed := ["general", "nearby", "private", "faction", "gang", "admin"]
+    if not channel in allowed or message.strip_edges().is_empty() or message.length() > 300: return ERR_INVALID_PARAMETER
+    var payload := {"type":"chat","channel":channel,"message":message.strip_edges()}
+    if channel == "private":
+        if target_account_id <= 0: return ERR_INVALID_PARAMETER
+        payload["target_account_id"] = target_account_id
+    return _world_socket.send_text(JSON.stringify(payload))
+
+func get_world_rtt_ms() -> float:
+    return _world_rtt_ms
+
+func _set_status_world(value: bool) -> void:
+    if _world_was_connected != value:
+        _world_was_connected = value
+        world_connection_changed.emit(value)
+
+func _process(_delta: float) -> void:
+    if _world_socket == null: return
+    _world_socket.poll()
+    var state := _world_socket.get_ready_state()
+    _set_status_world(state == WebSocketPeer.STATE_OPEN)
+    var now := Time.get_ticks_msec()/1000.0
+    if state == WebSocketPeer.STATE_OPEN:
+        _world_retry_at = 0.0
+        _world_retry_seconds = 1.0
+    if state == WebSocketPeer.STATE_OPEN and now - _world_ping_at >= 2.0:
+        _world_ping_at = now
+        _world_last_ping_nonce = str(Time.get_ticks_msec())
+        _world_last_ping_msec = Time.get_ticks_msec()
+        _world_socket.send_text(JSON.stringify({"type":"ping","nonce":_world_last_ping_nonce,"sent_ms":Time.get_unix_time_from_system()*1000.0}))
+    elif state == WebSocketPeer.STATE_CLOSED and _world_wanted:
+        var close_code := _world_socket.get_close_code()
+        if close_code in [4001, 4401, 4403, 4429]:
+            _world_wanted = false
+            _world_retry_at = 0.0
+            world_protocol_notice.emit("terminal_close", {"close_code":close_code})
+        elif _world_retry_at <= 0.0:
+            _world_retry_at = now + _world_retry_seconds
+            _world_retry_seconds = minf(_world_retry_seconds*2.0, 30.0)
+        elif now >= _world_retry_at:
+            _connect_world()
+    while _world_socket.get_available_packet_count() > 0:
+        var parsed: Variant = JSON.parse_string(_world_socket.get_packet().get_string_from_utf8())
+        if not parsed is Dictionary: continue
+        var kind := str(parsed.get("type", ""))
+        if kind == "player_position":
+            var account_id := int(parsed.get("account_id", 0))
+            live_player_update.emit(account_id, Vector3(float(parsed.get("x",0)),float(parsed.get("y",0)),float(parsed.get("z",0))), float(parsed.get("heading",0)), str(parsed.get("animation_state", "")))
+            if parsed.get("avatar", {}) is Dictionary:
+                live_player_avatar.emit(account_id, parsed.get("avatar", {}))
+        elif kind == "player_left":
+            world_player_left.emit(int(parsed.get("account_id", 0)))
+        elif kind == "chat_message":
+            world_chat_received.emit(str(parsed.get("channel","general")), int(parsed.get("account_id",0)), str(parsed.get("message","")))
+        elif kind == "pong":
+            if str(parsed.get("nonce", "")) == _world_last_ping_nonce and _world_last_ping_msec > 0:
+                _world_rtt_ms = float(Time.get_ticks_msec() - _world_last_ping_msec)
+                _world_last_ping_msec = 0
+        elif kind in ["welcome", "player_joined", "player_left", "pose_rejected", "error"]:
+            if kind == "welcome":
+                connected_server_id = str(parsed.get("server_id", selected_server_id))
+            if kind == "player_joined" and parsed.get("avatar", {}) is Dictionary:
+                live_player_avatar.emit(int(parsed.get("account_id", 0)), parsed.get("avatar", {}))
+            world_protocol_notice.emit(kind, parsed)
+        elif kind == "fatal":
+            _world_wanted = false
+            world_protocol_notice.emit(kind, parsed)
+        elif kind == "admin_notice":
+            admin_notification.emit(str(parsed.get("action", "")), str(parsed.get("reason", "")), int(parsed.get("duration_seconds", 0)))
+        elif kind == "admin_teleport":
+            admin_teleport_received.emit(Vector3(float(parsed.get("x",0)),float(parsed.get("y",0)),float(parsed.get("z",0))))
+
+func submit_admin_action(target_account_id: int, action: String, reason: String, duration_seconds: int = 0) -> Error:
+    return _send("admin_action", "/admin/actions", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"action":action,"reason":reason,"duration_seconds":duration_seconds}, true)
+
+func logout() -> void:
+    access_token = ""
+    _save_config()
+
+func _send(operation: String, path: String, method: int, data: Dictionary, authenticated: bool) -> Error:
+    if _http == null or _http.get_http_client_status() != HTTPClient.STATUS_DISCONNECTED:
+        return ERR_BUSY
+    if authenticated and access_token.is_empty():
+        return ERR_UNAUTHORIZED
+    var headers := PackedStringArray(["Content-Type: application/json"])
+    if authenticated:
+        headers.append("Authorization: Bearer " + access_token)
+    var body := "" if method == HTTPClient.METHOD_GET else JSON.stringify(data)
+    _pending_operation = operation
+    var result := _http.request(api_base_url + path, headers, method, body)
+    if result != OK:
+        _pending_operation = ""
+    return result
+
+func _on_request_completed(result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
+    var parsed: Variant = JSON.parse_string(body.get_string_from_utf8())
+    var payload: Dictionary = parsed if parsed is Dictionary else ({"items":parsed} if parsed is Array else {"detail":"Invalid server response"})
+    var success := result == HTTPRequest.RESULT_SUCCESS and response_code >= 200 and response_code < 300
+    if success and _pending_operation in ["login", "register"] and payload.has("access_token"):
+        access_token = str(payload.access_token)
+        _save_config()
+    if success and _pending_operation == "start_job":
+        active_job_run_id = int(payload.get("run_id", 0))
+    if success and _pending_operation == "v27_faction_vehicle_checkout":
+        active_v27_faction_lease_token = str(payload.get("lease_token", ""))
+    if success and _pending_operation == "v27_faction_vehicle_return":
+        active_v27_faction_lease_token = ""
+    if success and _pending_operation == "multiplayer_servers":
+        var servers: Array = payload.get("servers", []) if payload.get("servers", []) is Array else []
+        multiplayer_servers_received.emit(servers)
+    if not success:
+        payload["http_status"] = response_code
+        payload["transport_result"] = result
+    var completed_operation := _pending_operation
+    _pending_operation = ""
+    request_finished.emit(completed_operation, success, payload)
+
+func _load_config() -> void:
+    var cfg := ConfigFile.new()
+    if cfg.load(CONFIG_PATH) == OK:
+        api_base_url = str(cfg.get_value("server", "url", api_base_url))
+        access_token = str(cfg.get_value("session", "token", ""))
+        selected_server_id = str(cfg.get_value("server", "server_id", selected_server_id))
+        selected_server_ws_url = str(cfg.get_value("server", "ws_url", selected_server_ws_url))
+func _save_config() -> void:
+    var cfg := ConfigFile.new()
+    cfg.set_value("server", "url", api_base_url)
+    cfg.set_value("server", "server_id", selected_server_id)
+    cfg.set_value("server", "ws_url", selected_server_ws_url)
+    cfg.set_value("session", "token", access_token)
+    cfg.save(CONFIG_PATH)
+
+# V14: medical, police fines and impound services.
+func fetch_medical_status() -> Error:
+    return _send("medical_status", "/medical/status", HTTPClient.METHOD_GET, {}, true)
+
+func request_hospital_treatment() -> Error:
+    return _send("hospital_treatment", "/medical/hospital", HTTPClient.METHOD_POST, {}, true)
+
+func revive_player(target_account_id: int) -> Error:
+    if target_account_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("medical_revive", "/medical/revive", HTTPClient.METHOD_POST, {"target_account_id":target_account_id}, true)
+
+func fetch_my_fines() -> Error:
+    return _send("my_fines", "/police/fines", HTTPClient.METHOD_GET, {}, true)
+
+func pay_traffic_fine(fine_id: int) -> Error:
+    if fine_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("pay_fine", "/police/fines/%d/pay" % fine_id, HTTPClient.METHOD_POST, {}, true)
+
+func fetch_impounded_vehicles() -> Error:
+    return _send("impounded_vehicles", "/vehicles/impounded", HTTPClient.METHOD_GET, {}, true)
+
+func release_impounded_vehicle(impound_id: int) -> Error:
+    if impound_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("release_impound", "/vehicles/impounded/%d/release" % impound_id, HTTPClient.METHOD_POST, {}, true)
+
+
+# V15: player phone inbox, crafting, achievements and secure player market.
+func send_phone_message(recipient_account_id: int, message: String) -> Error:
+    if recipient_account_id <= 0 or message.strip_edges().is_empty(): return ERR_INVALID_PARAMETER
+    return _send("phone_send", "/phone/messages", HTTPClient.METHOD_POST, {"recipient_account_id":recipient_account_id,"message":message}, true)
+
+func fetch_phone_messages(unread_only: bool = false) -> Error:
+    return _send("phone_inbox", "/phone/messages?unread_only=" + str(unread_only).to_lower(), HTTPClient.METHOD_GET, {}, true)
+
+func mark_phone_message_read(message_id: int) -> Error:
+    if message_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("phone_read", "/phone/messages/%d/read" % message_id, HTTPClient.METHOD_POST, {}, true)
+
+func fetch_crafting_recipes() -> Error:
+    return _send("crafting_recipes", "/crafting/recipes", HTTPClient.METHOD_GET, {}, true)
+
+func craft_item(recipe_id: String, quantity: int = 1) -> Error:
+    if recipe_id.is_empty() or quantity < 1 or quantity > 20: return ERR_INVALID_PARAMETER
+    return _send("craft_item", "/crafting/craft", HTTPClient.METHOD_POST, {"recipe_id":recipe_id,"quantity":quantity}, true)
+
+func fetch_achievements() -> Error:
+    return _send("achievements", "/progression/achievements", HTTPClient.METHOD_GET, {}, true)
+
+func claim_achievement(achievement_key: String) -> Error:
+    if achievement_key.is_empty(): return ERR_INVALID_PARAMETER
+    return _send("achievement_claim", "/progression/achievements/" + achievement_key.uri_encode() + "/claim", HTTPClient.METHOD_POST, {}, true)
+
+func create_player_trade(item_id: String, quantity: int, price: int) -> Error:
+    if item_id.is_empty() or quantity < 1 or price < 1: return ERR_INVALID_PARAMETER
+    return _send("trade_create", "/market/trades", HTTPClient.METHOD_POST, {"item_id":item_id,"quantity":quantity,"price":price}, true)
+
+func fetch_player_trades() -> Error:
+    return _send("trade_list", "/market/trades", HTTPClient.METHOD_GET, {}, true)
+
+func buy_player_trade(listing_id: int) -> Error:
+    if listing_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("trade_buy", "/market/trades/%d/buy" % listing_id, HTTPClient.METHOD_POST, {}, true)
+
+func cancel_player_trade(listing_id: int) -> Error:
+    if listing_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("trade_cancel", "/market/trades/%d/cancel" % listing_id, HTTPClient.METHOD_POST, {}, true)
+
+
+func fetch_admin_players(search: String = "", limit: int = 50) -> Error:
+    var query := "?limit=" + str(clampi(limit, 1, 100))
+    if not search.is_empty(): query += "&search=" + search.uri_encode()
+    return _send("admin_players", "/admin/players" + query, HTTPClient.METHOD_GET, {}, true)
+
+func fetch_admin_player_detail(target_account_id: int) -> Error:
+    if target_account_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("admin_player_detail", "/admin/players/%d" % target_account_id, HTTPClient.METHOD_GET, {}, true)
+
+func admin_teleport_player(target_account_id: int, position: Vector3) -> Error:
+    if target_account_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("admin_teleport", "/admin/players/teleport", HTTPClient.METHOD_POST, {"target_account_id":target_account_id,"x":position.x,"y":position.y,"z":position.z}, true)
+
+# V16: support-ticket conversation and faction reference/access data.
+func fetch_ticket_messages(ticket_id: int) -> Error:
+    if ticket_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("ticket_messages", "/support/tickets/%d/messages" % ticket_id, HTTPClient.METHOD_GET, {}, true)
+
+func reply_support_ticket(ticket_id: int, message: String) -> Error:
+    if ticket_id <= 0 or message.strip_edges().length() < 2: return ERR_INVALID_PARAMETER
+    return _send("ticket_reply", "/support/tickets/%d/messages" % ticket_id, HTTPClient.METHOD_POST, {"message":message}, true)
+
+func fetch_faction_catalog() -> Error:
+    return _send("faction_catalog", "/factions/catalog", HTTPClient.METHOD_GET, {}, false)
+
+func fetch_my_faction_access() -> Error:
+    return _send("faction_access", "/factions/my-access", HTTPClient.METHOD_GET, {}, true)
+
+
+# V18 world-zone and combat-policy endpoints. PvP requests are authorized by the server.
+func fetch_world_zones() -> Error:
+    return _send("world_zones", "/world-zones", HTTPClient.METHOD_GET, {}, false)
+
+func fetch_my_world_zone() -> Error:
+    return _send("my_world_zone", "/world-zones/me", HTTPClient.METHOD_GET, {}, true)
+
+func request_combat_authorization(target_account_id: int) -> Error:
+    if target_account_id <= 0:
+        return ERR_INVALID_PARAMETER
+    return _send("combat_authorize", "/combat/authorize", HTTPClient.METHOD_POST, {"target_account_id": target_account_id}, true)
+
+# V22 civic economy and careers. All money-changing requests go through the authoritative API.
+func fetch_v22_economy_account() -> Error:
+    return _send("v22_economy_account", "/v22/economy/account", HTTPClient.METHOD_GET, {}, true)
+func fetch_v22_financial_ledger(limit: int = 100) -> Error:
+    return _send("v22_ledger", "/v22/economy/ledger?limit=%d" % clampi(limit, 1, 200), HTTPClient.METHOD_GET, {}, true)
+func transfer_v22_money(recipient_account_id: int, amount: int, idempotency_key: String, from_pocket: String = "bank", to_pocket: String = "bank", memo: String = "تحويل لاعب") -> Error:
+    if idempotency_key.length() < 12 or amount <= 0: return ERR_INVALID_PARAMETER
+    return _send("v22_transfer", "/v22/economy/transfer", HTTPClient.METHOD_POST, {"recipient_account_id":recipient_account_id,"amount":amount,"idempotency_key":idempotency_key,"from_pocket":from_pocket,"to_pocket":to_pocket,"memo":memo}, true)
+func fetch_v22_jobs() -> Error:
+    return _send("v22_jobs", "/v22/jobs", HTTPClient.METHOD_GET, {}, true)
+func accept_v22_job(job_id: String) -> Error:
+    return _send("v22_accept_job", "/v22/jobs/accept", HTTPClient.METHOD_POST, {"job_id":job_id}, true)
+func start_v22_job() -> Error:
+    return _send("v22_start_job", "/v22/jobs/start", HTTPClient.METHOD_POST, {}, true)
+func progress_v22_job(run_id: int, stage_number: int, idempotency_key: String) -> Error:
+    return _send("v22_job_progress", "/v22/jobs/progress", HTTPClient.METHOD_POST, {"run_id":run_id,"stage":str(stage_number),"idempotency_key":idempotency_key}, true)
+func complete_v22_job(run_id: int) -> Error:
+    return _send("v22_job_complete", "/v22/jobs/complete/%d" % run_id, HTTPClient.METHOD_POST, {}, true)
+func fetch_v22_businesses() -> Error:
+    return _send("v22_businesses", "/v22/businesses/me", HTTPClient.METHOD_GET, {}, true)
+func fetch_v22_invoices() -> Error:
+    return _send("v22_invoices", "/v22/invoices", HTTPClient.METHOD_GET, {}, true)
+func pay_v22_invoice(invoice_id: int) -> Error:
+    return _send("v22_pay_invoice", "/v22/invoices/%d/pay" % invoice_id, HTTPClient.METHOD_POST, {}, true)
+func found_v22_business(business_key: String, business_name: String) -> Error:
+    return _send("v22_found_business", "/v22/businesses/found", HTTPClient.METHOD_POST, {"business_key":business_key,"name":business_name}, true)
+func hire_v22_employee(business_id: int, account_id: int, salary: int, role: String = "staff") -> Error:
+    return _send("v22_hire", "/v22/businesses/%d/hire" % business_id, HTTPClient.METHOD_POST, {"account_id":account_id,"salary":salary,"role":role}, true)
+func run_v22_payroll(business_id: int) -> Error:
+    return _send("v22_payroll", "/v22/businesses/%d/payroll" % business_id, HTTPClient.METHOD_POST, {}, true)
+func set_v22_property_door(property_id: int, door_key: String, locked: bool) -> Error:
+    return _send("v22_door", "/v22/properties/%d/doors" % property_id, HTTPClient.METHOD_POST, {"door_key":door_key,"locked":locked}, true)
+func accept_v22_rental(property_id: int, rental_id: int) -> Error:
+    return _send("v22_rent_accept", "/v22/properties/%d/rent/%d/accept" % [property_id,rental_id], HTTPClient.METHOD_POST, {}, true)
+func deposit_v22_business(business_id: int, amount: int, idempotency_key: String) -> Error:
+    if business_id <= 0 or amount <= 0 or idempotency_key.length() < 12: return ERR_INVALID_PARAMETER
+    return _send("v22_business_deposit", "/v22/businesses/%d/deposit?amount=%d" % [business_id, amount], HTTPClient.METHOD_POST, {"idempotency_key":idempotency_key}, true)
+func fetch_v22_commercial_sites() -> Error:
+    return _send("v22_commercial_catalog", "/v22/properties/commercial/catalog", HTTPClient.METHOD_GET, {}, true)
+func buy_v22_commercial_site(site_key: String, idempotency_key: String) -> Error:
+    return _send("v22_commercial_buy", "/v22/properties/commercial/buy", HTTPClient.METHOD_POST, {"site_key":site_key,"idempotency_key":idempotency_key}, true)
+
+
+# V28.4: authoritative emergency calls and EMS field-care workflow.
+func create_rp_emergency_incident(service: String, category: String, description: String) -> Error:
+    if not ["police", "ems", "mechanic", "security"].has(service): return ERR_INVALID_PARAMETER
+    if description.strip_edges().length() < 5: return ERR_INVALID_PARAMETER
+    return _send("rp_emergency_create", "/rp/emergency/incidents", HTTPClient.METHOD_POST, {"service":service,"category":category,"description":description.strip_edges()}, true)
+
+func fetch_rp_emergency_incidents(service: String) -> Error:
+    if not ["police", "ems", "mechanic", "security"].has(service): return ERR_INVALID_PARAMETER
+    return _send("rp_emergency_list", "/rp/emergency/incidents?service=" + service.uri_encode(), HTTPClient.METHOD_GET, {}, true)
+
+func claim_rp_emergency_incident(incident_id: int) -> Error:
+    if incident_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("rp_emergency_claim", "/rp/emergency/incidents/%d/claim" % incident_id, HTTPClient.METHOD_POST, {}, true)
+
+func update_rp_emergency_incident(incident_id: int, status: String, outcome: String = "") -> Error:
+    if incident_id <= 0 or not ["enroute", "on_scene", "resolved", "cancelled"].has(status): return ERR_INVALID_PARAMETER
+    return _send("rp_emergency_status", "/rp/emergency/incidents/%d/status" % incident_id, HTTPClient.METHOD_PATCH, {"status":status,"outcome":outcome}, true)
+
+func treat_rp_emergency_patient(incident_id: int, treatment: String) -> Error:
+    if incident_id <= 0 or not ["first_aid", "stabilize", "revive"].has(treatment): return ERR_INVALID_PARAMETER
+    return _send("rp_emergency_treat", "/rp/emergency/incidents/%d/treat" % incident_id, HTTPClient.METHOD_POST, {"treatment":treatment}, true)
+
+func fetch_rp_emergency_history(incident_id: int) -> Error:
+    if incident_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("rp_emergency_history", "/rp/emergency/incidents/%d/history" % incident_id, HTTPClient.METHOD_GET, {}, true)
+
+# V28.5: civic identity, written driver exams, licensing decisions and road checks.
+func fetch_v28_civic_identity() -> Error:
+    return _send("v28_civic_identity", "/rp/civic/identity", HTTPClient.METHOD_GET, {}, true)
+
+func apply_v28_driver_license(license_type: String) -> Error:
+    if not ["car", "commercial"].has(license_type): return ERR_INVALID_PARAMETER
+    return _send("v28_license_apply", "/rp/civic/licenses/apply", HTTPClient.METHOD_POST, {"license_type":license_type}, true)
+
+func submit_v28_license_exam(application_id: int, answers: Array[int]) -> Error:
+    if application_id <= 0 or answers.size() != 5: return ERR_INVALID_PARAMETER
+    return _send("v28_license_exam", "/rp/civic/licenses/%d/written-exam" % application_id, HTTPClient.METHOD_POST, {"answers":answers}, true)
+
+func decide_v28_driver_license(application_id: int, decision: String, reason: String) -> Error:
+    if application_id <= 0 or not ["approve", "reject"].has(decision) or reason.strip_edges().length() < 5: return ERR_INVALID_PARAMETER
+    return _send("v28_license_decision", "/rp/civic/licenses/%d/decision" % application_id, HTTPClient.METHOD_POST, {"decision":decision,"reason":reason.strip_edges()}, true)
+
+func register_v28_owned_vehicle(vehicle_id: int) -> Error:
+    if vehicle_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("v28_vehicle_register", "/rp/civic/vehicles/%d/register" % vehicle_id, HTTPClient.METHOD_POST, {}, true)
+
+func fetch_v28_road_check(vehicle_id: int) -> Error:
+    if vehicle_id <= 0: return ERR_INVALID_PARAMETER
+    return _send("v28_road_check", "/rp/civic/vehicles/%d/road-check" % vehicle_id, HTTPClient.METHOD_GET, {}, true)
+
+func fetch_v28_license_questions() -> Error:
+    return _send("v28_license_questions", "/rp/civic/licenses/exam/questions", HTTPClient.METHOD_GET, {}, true)
+
+# V39 mechanic and taxi service APIs.
+func v39_mechanic_create_order(x: float, z: float, vehicle_id: int = 0, kind: String = "repair", repair_type: String = "body") -> Error:
+    var body := {"x":x,"z":z,"kind":kind,"repair_type":repair_type}
+    if vehicle_id > 0: body["vehicle_id"] = vehicle_id
+    return _send("v39_mechanic_create", "/v39/mechanic/orders", HTTPClient.METHOD_POST, body, true)
+func v39_mechanic_orders() -> Error:
+    return _send("v39_mechanic_list", "/v39/mechanic/orders", HTTPClient.METHOD_GET, {}, true)
+func v39_mechanic_history() -> Error:
+    return _send("v39_mechanic_history", "/v39/mechanic/history", HTTPClient.METHOD_GET, {}, true)
+func v39_mechanic_accept(order_id: int) -> Error:
+    return _send("v39_mechanic_accept", "/v39/mechanic/orders/%d/accept" % order_id, HTTPClient.METHOD_POST, {}, true)
+func v39_mechanic_complete(order_id: int, x: float, z: float) -> Error:
+    return _send("v39_mechanic_complete", "/v39/mechanic/orders/%d/complete" % order_id, HTTPClient.METHOD_POST, {"x":x,"z":z}, true)
+func v39_taxi_register() -> Error:
+    return _send("v39_taxi_register", "/v39/taxi/driver/register", HTTPClient.METHOD_POST, {}, true)
+func v39_taxi_offline() -> Error:
+    return _send("v39_taxi_offline", "/v39/taxi/driver/offline", HTTPClient.METHOD_POST, {}, true)
+func v39_taxi_create_ride(x: float, z: float, dest_x: float, dest_z: float) -> Error:
+    return _send("v39_taxi_create", "/v39/taxi/rides", HTTPClient.METHOD_POST, {"x":x,"z":z,"dest_x":dest_x,"dest_z":dest_z}, true)
+func v39_taxi_rides() -> Error:
+    return _send("v39_taxi_list", "/v39/taxi/rides", HTTPClient.METHOD_GET, {}, true)
+func v39_taxi_history() -> Error:
+    return _send("v39_taxi_history", "/v39/taxi/history", HTTPClient.METHOD_GET, {}, true)
+func v39_taxi_driver_profile() -> Error:
+    return _send("v39_taxi_driver_profile", "/v39/taxi/driver/profile", HTTPClient.METHOD_GET, {}, true)
+func v39_taxi_accept(ride_id: int) -> Error:
+    return _send("v39_taxi_accept", "/v39/taxi/rides/%d/accept" % ride_id, HTTPClient.METHOD_POST, {}, true)
+func v39_taxi_start(ride_id: int, x: float, z: float) -> Error:
+    return _send("v39_taxi_start", "/v39/taxi/rides/%d/start" % ride_id, HTTPClient.METHOD_POST, {"x":x,"z":z}, true)
+func v39_taxi_meter(ride_id: int, x: float, z: float) -> Error:
+    return _send("v39_taxi_meter", "/v39/taxi/rides/%d/meter" % ride_id, HTTPClient.METHOD_POST, {"x":x,"z":z}, true)
+func v39_taxi_complete(ride_id: int, x: float, z: float) -> Error:
+    return _send("v39_taxi_complete", "/v39/taxi/rides/%d/complete" % ride_id, HTTPClient.METHOD_POST, {"x":x,"z":z}, true)
+func v39_taxi_rate(ride_id: int, rating: int) -> Error:
+    return _send("v39_taxi_rate", "/v39/taxi/rides/%d/rate" % ride_id, HTTPClient.METHOD_POST, {"rating":rating}, true)

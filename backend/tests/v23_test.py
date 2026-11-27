@@ -1,0 +1,125 @@
+import os, tempfile
+fd, dbpath = tempfile.mkstemp(suffix=".db"); os.close(fd)
+os.environ["DATABASE_URL"] = "sqlite:///" + dbpath
+os.environ["JWT_SECRET"] = "test-secret-v23-only"
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from app.main import app, SessionLocal, Account, Profile, FactionMembership, FactionMemberUnit, V23FactionAttendance
+c = TestClient(app)
+
+def register(email, name):
+    r = c.post("/auth/register", json={"email":email,"password":"StrongPass123!","display_name":name})
+    assert r.status_code == 200, r.text
+    return r.json()["access_token"], r.json()["account_id"]
+def h(token): return {"Authorization":"Bearer " + token}
+def pass_course(token, course):
+    r=c.get("/v23/factions/training/"+course,headers=h(token)); assert r.status_code==200,r.text
+    answers={q["id"]:0 for q in r.json()["questions"]}
+    r=c.post("/v23/factions/training/"+course+"/submit",headers=h(token),json={"answers":answers})
+    assert r.status_code==200 and r.json()["passed"] is True,r.text
+    return r.json()
+
+police,pid=register("police-v23@example.com","OfficerV23")
+army,aid=register("army-v23@example.com","ArmyV23")
+guard,gid=register("guard-v23@example.com","GuardV23")
+ems,eid=register("ems-v23@example.com","MedicV23")
+target,tid=register("target-v23@example.com","TargetV23")
+applicant,ap_id=register("applicant-v23@example.com","ApplicantV23")
+admin,admin_id=register("admin-v23@example.com","AdminV23")
+with SessionLocal() as db:
+    db.get(Account,admin_id).role="owner"
+    rows=[(pid,"police",7,"swat"),(aid,"army",9,"logistics"),(gid,"republican_guard",18,"convoy"),(eid,"ems",4,"emergency")]
+    for account_id,faction,rank,unit in rows:
+        profile=db.scalar(select(Profile).where(Profile.account_id==account_id)); profile.faction=faction
+        db.add(FactionMembership(account_id=account_id,faction_id=faction,rank=rank,on_duty=True))
+        db.add(FactionMemberUnit(account_id=account_id,unit_id=unit))
+    db.commit()
+
+# Official catalogue contains four independently joinable organizations; SWAT inherits police rank/unit.
+catalog=c.get("/v23/factions/catalog").json()
+assert set(catalog["factions"])=={"police","army","republican_guard","ems"}
+assert catalog["swat"]["parent"]=="police" and catalog["swat"]["independent_applications"] is False
+for token, expected in [(police,"زي مساعد"),(army,"زي ضابط رائد"),(guard,"الزي الرسمي للقائد"),(ems,"زي تمريض")]:
+    overview=c.get("/v23/factions/overview",headers=h(token)); assert overview.status_code==200 and overview.json()["uniform"]==expected,overview.text
+# Server, not the UI, rejects a rank-inappropriate action and then accepts a qualified one.
+with SessionLocal() as db: db.get(FactionMembership,pid).rank=1; db.commit()
+assert c.post("/v23/police/actions",headers=h(police),json={"action":"detain","target_account_id":tid,"details":"اختبار"}).status_code==403
+with SessionLocal() as db: db.get(FactionMembership,pid).rank=7; db.commit()
+r=c.post("/v23/police/actions",headers=h(police),json={"action":"detain","target_account_id":tid,"details":"توقيف RP بسبب مسجل"})
+assert r.status_code==200,r.text
+assert c.post("/v23/police/actions",headers=h(target),json={"action":"search","target_account_id":pid}).status_code==403
+# SWAT remains police-only, requires a SWAT unit, rank and a server-scored certificate.
+assert c.post("/v23/police/actions",headers=h(police),json={"action":"swat_deploy","details":"عملية تدريبية"}).status_code==403
+pass_course(police,"swat_qualification")
+r=c.post("/v23/police/actions",headers=h(police),json={"action":"swat_deploy","details":"عملية RP مصرح بها"})
+assert r.status_code==200,r.text
+lease=c.post("/factions/garage/dispatch",headers=h(police),json={"model_id":"swat_van"})
+assert lease.status_code==200,lease.text
+assert c.post("/factions/garage/return",headers=h(police),json={"lease_token":lease.json()["lease_token"]}).status_code==200
+# A police rank alone cannot issue traffic fines or file investigation evidence outside the relevant unit.
+assert c.post("/police/fines",headers=h(police),json={"target_account_id":tid,"reason":"مخالفة سرعة موثقة","amount":100}).status_code==403
+with SessionLocal() as db: db.get(FactionMemberUnit,pid).unit_id="traffic"; db.commit()
+assert c.post("/police/fines",headers=h(police),json={"target_account_id":tid,"reason":"مخالفة سرعة موثقة","amount":100}).status_code==200
+assert c.post("/v23/police/actions",headers=h(police),json={"action":"evidence","target_account_id":tid,"details":"دليل مروري موثق"}).status_code==403
+with SessionLocal() as db: db.get(FactionMemberUnit,pid).unit_id="investigations"; db.commit()
+assert c.post("/v23/police/actions",headers=h(police),json={"action":"evidence","target_account_id":tid,"details":"دليل قضية موثق"}).status_code==200
+# Army base permissions, seeded controlled stock, certified missions and rank-limited withdrawal.
+assert c.get("/v23/army/base/access",headers=h(army)).status_code==200
+stock=c.get("/v23/army/armory",headers=h(army)); assert stock.status_code==200 and len(stock.json()["items"])>=5
+change=c.post("/v23/army/armory",headers=h(army),json={"item_id":"medical_kit","quantity":2,"action":"issue"})
+assert change.status_code==200 and change.json()["quantity"]==38,change.text
+pass_course(army,"army_basic")
+mission=c.post("/v23/army/missions",headers=h(army),json={"mission_id":"base_security","summary":"تأمين القاعدة في تمرين RP"})
+assert mission.status_code==200,mission.text
+assert c.post("/factions/garage/dispatch",headers=h(army),json={"model_id":"army_supply_truck"}).status_code==403
+army_permit=c.post("/v23/army/permits",headers=h(army),json={"account_id":aid,"vehicle_class":"transport","duration_hours":24})
+assert army_permit.status_code==200,army_permit.text
+army_vehicle=c.post("/factions/garage/dispatch",headers=h(army),json={"model_id":"army_supply_truck"})
+assert army_vehicle.status_code==200,army_vehicle.text
+assert c.post("/factions/garage/return",headers=h(army),json={"lease_token":army_vehicle.json()["lease_token"]}).status_code==200
+# Republican Guard HQ rooms and rank-authorized entry permits, with recorded duty/mission trails.
+hq=c.get("/v23/guard/headquarters",headers=h(guard)); assert hq.status_code==200 and hq.json()["floors"]==[0,1,2]
+with SessionLocal() as db: db.get(FactionMembership,gid).rank=1; db.commit()
+ground_hq=c.get("/v23/guard/headquarters",headers=h(guard)); assert ground_hq.status_code==200 and ground_hq.json()["floors"]==[0]
+with SessionLocal() as db: db.get(FactionMembership,gid).rank=18; db.commit()
+pass_course(guard,"guard_convoy")
+mission=c.post("/v23/guard/missions",headers=h(guard),json={"action":"convoy","details":"مرافقة رسمية تدريبية"})
+assert mission.status_code==200,mission.text
+permit=c.post("/v23/guard/entry-permits",headers=h(guard),json={"floor":2,"room_id":"commander_office","visitor_account_id":tid,"reason":"اجتماع رسمي مسجل"})
+assert permit.status_code==200,permit.text
+assert c.post("/factions/garage/dispatch",headers=h(guard),json={"model_id":"guard_armored"}).status_code==403
+guard_permit=c.post("/republican-guard/vehicle-permits",headers=h(guard),json={"account_id":gid,"vehicle_class":"armored","duration_hours":24})
+assert guard_permit.status_code==200,guard_permit.text
+guard_vehicle=c.post("/factions/garage/dispatch",headers=h(guard),json={"model_id":"guard_armored"})
+assert guard_vehicle.status_code==200,guard_vehicle.text
+assert c.post("/factions/garage/return",headers=h(guard),json={"lease_token":guard_vehicle.json()["lease_token"]}).status_code==200
+assert c.get("/republican-guard/headquarters/access",headers=h(target)).json()["allowed"] is False
+# EMS intake, training-gated treatment/revival, patient transport, and room catalog.
+assert c.get("/v23/hospital/facilities").json()["rooms"]
+intake=c.post("/v23/ems/intake",headers=h(ems),json={"target_account_id":tid,"symptoms":"إصابة تدريبية بسيطة","triage":"routine"})
+assert intake.status_code==200,intake.text
+assert c.post("/v23/ems/treat",headers=h(ems),json={"target_account_id":tid,"details":"إسعاف أولي"}).status_code==403
+pass_course(ems,"ems_first_aid")
+treat=c.post("/v23/ems/treat",headers=h(ems),json={"target_account_id":tid,"details":"علاج أولي"})
+assert treat.status_code==200 and treat.json()["health"]>=30,treat.text
+assert c.post("/v23/ems/revive",headers=h(ems),json={"target_account_id":tid}).status_code==403
+pass_course(ems,"ems_advanced")
+revive=c.post("/v23/ems/revive",headers=h(ems),json={"target_account_id":tid,"details":"إنعاش مؤهل"})
+assert revive.status_code==200 and revive.json()["health"]==50,revive.text
+assert c.post("/v23/ems/transport",headers=h(ems),json={"target_account_id":tid,"details":"نقل إلى جناح الطوارئ"}).status_code==200
+# Attendance is durable and salaries are rank-dependent while the member is on duty.
+assert c.post("/factions/salary",headers=h(police)).status_code==200
+assert c.post("/factions/duty",headers=h(police)).status_code==200
+assert c.post("/factions/duty",headers=h(police)).status_code==200
+attendance=c.get("/v23/factions/attendance",headers=h(police)); assert attendance.status_code==200 and len(attendance.json())>=1
+# Applications are admin reviewed; SWAT cannot be applied to as a standalone faction.
+assert c.post("/factions/apply",headers=h(applicant),json={"faction_id":"swat","note":"طلب"}).status_code==400
+ap=c.post("/factions/apply",headers=h(applicant),json={"faction_id":"ems","note":"أرغب بالانضمام"}); assert ap.status_code==200,ap.text
+review=c.patch("/admin/faction-applications/"+str(ap.json()["application_id"]),headers=h(admin),json={"status":"approved"})
+assert review.status_code==200,review.text
+assert c.get("/v23/factions/overview",headers=h(applicant)).json()["faction_id"]=="ems"
+# All sensitive endpoints reject outsiders independent of any UI visibility.
+assert c.post("/v23/army/missions",headers=h(target),json={"mission_id":"base_security","summary":"محاولة غير مخولة"}).status_code==403
+assert c.get("/v23/factions/records",headers=h(police)).status_code==200
+print("PASS V23: rank/duty enforcement, faction uniforms, SWAT qualification/fleet, scored training, Army base/missions/stock and permit-gated fleet, Guard HQ/operations/entry permits and permit-gated armored fleet, EMS patient care/transport, attendance/salary, applications and audit")
+os.unlink(dbpath)

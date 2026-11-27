@@ -1,0 +1,93 @@
+extends RefCounted
+## هندسة مرافق الحرس فقط؛ لا تمنح صلاحية. كل الأبواب والخدمات الحساسة تتحقق من الخادم.
+const GOLD := Color(0.82, 0.63, 0.20)
+const GUARD := Color(0.16, 0.22, 0.19)
+const MARBLE := Color(0.68, 0.67, 0.61)
+const RED := Color(0.40, 0.12, 0.12)
+const FLOOR_HEIGHT := 4.2
+static func build_headquarters(root: Node3D, offset: Vector3) -> Array[Dictionary]:
+    var points: Array[Dictionary] = []
+    for floor in range(3):
+        var y := float(floor) * FLOOR_HEIGHT
+        _box(root, "GuardFloor_%d" % floor, offset + Vector3(0,y,0), Vector3(36,0.25,30), MARBLE, true)
+        _box(root, "GuardBack_%d" % floor, offset + Vector3(0,y+2.0,-14.8), Vector3(36,4,0.3), GUARD, true)
+        _box(root, "GuardLeft_%d" % floor, offset + Vector3(-17.8,y+2.0,0), Vector3(0.3,4,30), GUARD, true)
+        _box(root, "GuardRight_%d" % floor, offset + Vector3(17.8,y+2.0,0), Vector3(0.3,4,30), GUARD, true)
+        _label(root, offset + Vector3(0,y+3.35,-14.15), ["الطابق 0 | البوابة والمرآب والتفتيش","الطابق 1 | القيادة والعمليات والوحدات","الطابق 2 | المراسم والقيادة العليا"][floor], 32, Color(0.98,0.84,0.48))
+    _add_headquarters_facade(root, offset)
+    _label(root, offset + Vector3(-11,2.7,-11), "بوابة الحرس ونقاط التفتيش", 23, Color(0.88,0.92,0.82))
+    for slot in range(5):
+        var x := -12.0 + slot * 6.0
+        _box(root,"GuardMotorpool_%d"%slot,offset+Vector3(x,0.04,-5),Vector3(4.5,0.06,8.6),Color(0.10,0.15,0.13),false)
+        if slot < 3: _box(root,"GuardVehicle_%d"%slot,offset+Vector3(x,0.65,-5),Vector3(2.4,0.9,4.6),Color(0.20,0.25,0.22),false)
+    _label(root, offset+Vector3(0,2.55,7.5), "قاعة المراسم وتدريب الحماية", 22, Color(0.90,0.88,0.76))
+    for i in range(8): _box(root,"GuardCeremonySeat",offset+Vector3(-8+(i%4)*5.2,0.55,8+(i/4)*1.6),Vector3(1.6,0.8,0.8),RED,false)
+    _desk(root,offset+Vector3(-11,FLOOR_HEIGHT,-5),Color(0.17,0.22,0.20))
+    _desk(root,offset+Vector3(0,FLOOR_HEIGHT,-5),Color(0.17,0.22,0.20))
+    _desk(root,offset+Vector3(11,FLOOR_HEIGHT,-5),Color(0.17,0.22,0.20))
+    _label(root,offset+Vector3(0,FLOOR_HEIGHT+2.7,-11.5),"غرفة عمليات المواكب والحماية",25,Color(0.82,0.92,0.95))
+    for i in range(6): _box(root,"GuardOpsDesk",offset+Vector3(-10+(i%3)*10,FLOOR_HEIGHT,-1+(i/3)*5),Vector3(3.5,1,1.2),GUARD,false)
+    _label(root,offset+Vector3(10,FLOOR_HEIGHT+2.5,7),"مكاتب الوحدات والتصاريح",21,Color(0.90,0.87,0.72))
+    for i in range(5): _box(root,"GuardUnitLocker",offset+Vector3(7+(i%2)*3.5,FLOOR_HEIGHT+1.0,8+(i/2)*2),Vector3(1.8,2,0.55),GUARD,false)
+    _label(root,offset+Vector3(0,FLOOR_HEIGHT*2+2.8,-11.4),"قيادة الحرس الجمهوري",27,Color(0.98,0.84,0.48))
+    for x in [-10,0,10]: _desk(root,offset+Vector3(x,FLOOR_HEIGHT*2,-4),Color(0.28,0.20,0.12))
+    _label(root,offset+Vector3(0,FLOOR_HEIGHT*2+2.3,7),"قاعة الاجتماعات الرسمية",21,Color(0.90,0.87,0.72))
+    _box(root,"GuardCouncilTable",offset+Vector3(0,FLOOR_HEIGHT*2+0.6,6),Vector3(13,1.1,2.6),Color(0.25,0.20,0.14),false)
+    _marker(root,points,offset+Vector3(0,0.08,11.8),"الخروج من المقر","exit")
+    _marker(root,points,offset+Vector3(-10,0.08,4.6),"بوابة الدخول والتحقق","access")
+    _marker(root,points,offset+Vector3(0,0.08,-8),"الدوام والتدريب","duty_training")
+    _marker(root,points,offset+Vector3(10,0.08,4.6),"مرآب المواكب","vehicles")
+    _marker(root,points,offset+Vector3(-10,FLOOR_HEIGHT+0.08,7),"عمليات الحماية","missions")
+    _marker(root,points,offset+Vector3(10,FLOOR_HEIGHT+0.08,7),"تصاريح المناطق الحساسة","permits")
+    _marker(root,points,offset+Vector3(0,FLOOR_HEIGHT+0.08,-7.5),"السجل والانضباط","records")
+    _marker(root,points,offset+Vector3(0,FLOOR_HEIGHT*2+0.08,7),"القيادة والتعيينات","command")
+    _marker(root,points,offset+Vector3(16,FLOOR_HEIGHT*2+0.08,0),"المصعد","elevator")
+    return points
+static func _add_headquarters_facade(root: Node3D, offset: Vector3) -> void:
+    var trim := Color(0.10,0.15,0.13)
+    var gold := Color(0.72,0.55,0.23)
+    var glass := Color(0.12,0.22,0.21)
+    for floor in range(3):
+        var y := float(floor) * FLOOR_HEIGHT
+        _box(root,"GuardFacadeBelt_%d"%floor,offset+Vector3(0,y+3.88,14.96),Vector3(36.3,0.2,0.4),trim,false)
+        for x in [-15,-9,-3,3,9,15]:
+            _box(root,"GuardFacadePier_%d"%floor,offset+Vector3(x,y+2.0,15.0),Vector3(0.3,3.8,0.42),gold,false)
+        for x in [-12,-6,0,6,12]:
+            _box(root,"GuardWindow_%d"%floor,offset+Vector3(x,y+2.0,14.58),Vector3(3.4,2.45,0.06),glass,false)
+    _box(root,"GuardEntranceCanopy",offset+Vector3(0,4.15,16.0),Vector3(13,0.35,2.5),trim,false)
+    for x in [-5.7,5.7]: _box(root,"GuardEntranceColumn",offset+Vector3(x,2.0,15.6),Vector3(0.5,4.0,0.55),gold,false)
+    _box(root,"GuardRoofCoping",offset+Vector3(0,10.25,0),Vector3(36.5,0.55,30.5),trim,false)
+    _box(root,"GuardSignBacking",offset+Vector3(0,8.65,14.98),Vector3(14,1.0,0.22),GUARD,false)
+    _label(root,offset+Vector3(0,8.5,14.82),"القيادة العامة للحرس الجمهوري",27,Color(0.98,0.84,0.48))
+
+static func build_palace(root: Node3D, offset: Vector3) -> Array[Dictionary]:
+    var points: Array[Dictionary] = []
+    _box(root,"PalaceGround",offset+Vector3(0,-0.1,0),Vector3(42,0.25,34),MARBLE,true)
+    for side in [-1,1]: _box(root,"PalaceWing",offset+Vector3(side*19,3,0),Vector3(4,6,34),Color(0.72,0.67,0.55),true)
+    _box(root,"PalaceBack",offset+Vector3(0,3,-16),Vector3(34,6,0.35),Color(0.55,0.48,0.37),true)
+    _label(root,offset+Vector3(0,4.8,-15.5),"القصر السيادي | المنطقة المحمية",40,Color(0.98,0.84,0.48))
+    _box(root,"CeremonyHall",offset+Vector3(0,0.8,-5),Vector3(16,1.4,6),Color(0.42,0.10,0.10),false)
+    _label(root,offset+Vector3(0,3.0,-5),"قاعة الاستقبال والمراسم الرسمية",25,Color(0.96,0.90,0.73))
+    _box(root,"OfficialOffice",offset+Vector3(-10,0.7,7),Vector3(7,1.2,5),Color(0.25,0.20,0.14),false)
+    _box(root,"SecureMeeting",offset+Vector3(10,0.7,7),Vector3(7,1.2,5),Color(0.20,0.25,0.22),false)
+    for x in [-15,-10,-5,0,5,10,15]: _box(root,"PalaceGuardPost",offset+Vector3(x,1.2,12),Vector3(1.3,2.4,1.3),GUARD,false)
+    _label(root,offset+Vector3(0,3.1,11.2),"نقاط حراسة البوابة الداخلية",22,Color(0.88,0.92,0.82))
+    _marker(root,points,offset+Vector3(0,0.08,15),"الخروج من القصر","exit")
+    _marker(root,points,offset+Vector3(-12,0.08,7),"تصريح القصر","palace_permit")
+    _marker(root,points,offset+Vector3(0,0.08,-5),"قاعة المراسم","ceremony")
+    _marker(root,points,offset+Vector3(12,0.08,7),"حراسة الشخصية الرسمية","protect_person")
+    return points
+static func _marker(root:Node3D,points:Array[Dictionary],pos:Vector3,title:String,action:String)->void:
+    var node:=Node3D.new(); node.name="GuardInteraction_"+action; node.position=pos
+    var ring:=MeshInstance3D.new(); var mesh:=TorusMesh.new(); mesh.inner_radius=0.62; mesh.outer_radius=0.84; ring.mesh=mesh
+    var mat:=StandardMaterial3D.new(); mat.albedo_color=GOLD; mat.emission_enabled=true; mat.emission=GOLD; mat.emission_energy_multiplier=0.75; ring.material_override=mat; node.add_child(ring)
+    var label:=Label3D.new(); label.text=title; label.position=Vector3(0,1.4,0); label.font_size=27; label.outline_size=6; label.modulate=Color(1,0.9,0.62); node.add_child(label); root.add_child(node)
+    points.append({"position":pos,"title":title,"action":action})
+static func _box(root:Node3D,n:String,pos:Vector3,size:Vector3,color:Color,collision:bool)->void:
+    var body:=StaticBody3D.new() if collision else Node3D.new(); body.name=n; body.position=pos
+    var mi:=MeshInstance3D.new(); var mesh:=BoxMesh.new(); mesh.size=size; mi.mesh=mesh; var mat:=StandardMaterial3D.new(); mat.albedo_color=color; mat.roughness=0.44; mi.material_override=mat; body.add_child(mi)
+    if collision: var shape:=CollisionShape3D.new(); var box:=BoxShape3D.new(); box.size=size; shape.shape=box; body.add_child(shape)
+    root.add_child(body)
+static func _label(root:Node3D,pos:Vector3,text:String,size:int,color:Color)->void:
+    var label:=Label3D.new(); label.text=text; label.position=pos; label.font_size=size; label.outline_size=5; label.modulate=color; root.add_child(label)
+static func _desk(root:Node3D,pos:Vector3,color:Color)->void: _box(root,"GuardDesk",pos+Vector3(0,1,0),Vector3(3.4,1,1.2),color,false)

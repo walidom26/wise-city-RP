@@ -1,0 +1,40 @@
+import os, tempfile
+from pathlib import Path
+fd, dbpath = tempfile.mkstemp(suffix='.db'); os.close(fd)
+os.environ['DATABASE_URL'] = 'sqlite:///' + dbpath
+os.environ['JWT_SECRET'] = 'test-secret-v14-only'
+from fastapi.testclient import TestClient
+from app.main import app, SessionLocal, Account, Profile, OwnedVehicle, FactionMembership
+c=TestClient(app)
+def register(email,name):
+ r=c.post('/auth/register',json={'email':email,'password':'StrongPass123!','display_name':name}); assert r.status_code==200,r.text
+ return r.json()['access_token'],r.json()['account_id']
+def h(t): return {'Authorization':'Bearer '+t}
+player, pid=register('player@example.com','PlayerOne')
+ems, eid=register('ems@example.com','MedicOne')
+admin, aid=register('admin@example.com','AdminOne')
+with SessionLocal() as db:
+    db.get(Account,aid).role='owner'
+    db.scalar(__import__('sqlalchemy').select(Profile).where(Profile.account_id==eid)).faction='ems'
+    db.add(FactionMembership(account_id=eid,faction_id='ems',rank=4,on_duty=True))
+    db.commit()
+assert c.get('/medical/status',headers=h(player)).json()['health']==100
+r=c.post('/medical/damage?amount=100',headers=h(player)); assert r.status_code==400
+r=c.post('/medical/damage?amount=50',headers=h(player)); assert r.json()['health']==50
+r=c.post('/medical/damage?amount=50',headers=h(player)); assert r.json()['is_down'] is True
+assert c.post('/medical/revive',headers=h(player),json={'target_account_id':pid}).status_code==403
+r=c.post('/medical/revive',headers=h(ems),json={'target_account_id':pid}); assert r.status_code==200 and r.json()['health']==50,r.text
+r=c.post('/medical/hospital',headers=h(player)); assert r.status_code==200 and r.json()['health']==100,r.text
+r=c.post('/police/fines',headers=h(admin),json={'target_account_id':pid,'reason':'Speeding in city zone','amount':150}); assert r.status_code==200,r.text
+fine_id=r.json()['fine_id']
+assert len(c.get('/police/fines',headers=h(player)).json())==1
+assert c.post(f'/police/fines/{fine_id}/pay',headers=h(player)).status_code==200
+assert c.post(f'/police/fines/{fine_id}/pay',headers=h(player)).status_code==409
+with SessionLocal() as db:
+ v=OwnedVehicle(owner_account_id=pid,model_id='sedan_01',display_name='Sedan',plate='V14TEST01'); db.add(v); db.commit(); vid=v.id
+r=c.post('/admin/vehicles/impound',headers=h(admin),json={'vehicle_id':vid,'reason':'Illegal parking','fee':200}); assert r.status_code==200,r.text
+imp_id=r.json()['impound_id']
+assert len(c.get('/vehicles/impounded',headers=h(player)).json())==1
+assert c.post(f'/vehicles/impounded/{imp_id}/release',headers=h(player)).status_code==200
+print('PASS: V14 medical state, damage/downed state, EMS-only revive, hospital treatment, traffic fine payment anti-repeat, vehicle impound and paid release')
+os.unlink(dbpath)

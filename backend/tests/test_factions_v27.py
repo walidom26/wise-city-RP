@@ -1,0 +1,107 @@
+"""V27 faction facility and fleet authorization integration checks."""
+import os, tempfile
+from pathlib import Path
+_tmp=tempfile.TemporaryDirectory()
+os.environ['DATABASE_URL']='sqlite:///'+str(Path(_tmp.name)/'factions.db')
+os.environ['JWT_SECRET']='test-only-faction-secret-000000000000000000'
+from fastapi.testclient import TestClient
+from sqlalchemy import select, text
+from app.main import app, SessionLocal, Account, FactionMembership, FactionMemberUnit, FactionVehiclePermit, V23FactionTraining
+
+client=TestClient(app)
+r=client.post('/auth/register',json={'email':'faction@test.invalid','password':'FactionPass!123','display_name':'FactionTest'})
+assert r.status_code==200, r.text
+token=r.json()['access_token']; h={'Authorization':'Bearer '+token}
+with SessionLocal() as db:
+    account=db.scalar(select(Account).where(Account.email=='faction@test.invalid'))
+    db.add(FactionMembership(account_id=account.id,faction_id='police',rank=5,on_duty=True))
+    db.add(FactionMemberUnit(account_id=account.id,unit_id='general'))
+    db.commit()
+catalog=client.get('/v27/factions/catalog')
+assert catalog.status_code==200 and len(catalog.json()['factions'])==9
+assert len(catalog.json()['factions']['police']['ranks'])==13
+assert catalog.json()['swat']['parent']=='police'
+cat=client.get('/v27/factions/facilities')
+assert cat.status_code==200 and set(cat.json()['facilities'])=={'police','army','republican_guard','ems','government','mechanic','taxi','media','gang'}
+access=client.get('/v27/factions/facility/police',headers=h)
+assert access.status_code==200 and access.json()['facility']=='مجمّع قيادة الشرطة'
+rooms={x['id']:x for x in access.json()['rooms']}
+assert rooms['public_lobby']['allowed'] is True
+assert rooms['chief_office']['allowed'] is False
+fleet=client.get('/v27/factions/fleet',headers=h)
+assert fleet.status_code==200 and any(v['model_id']=='police_sedan' and v['available_to_member'] for v in fleet.json()['vehicles'])
+checkout=client.post('/v27/factions/vehicles/checkout',headers=h,json={'model_id':'police_sedan'})
+assert checkout.status_code==200,checkout.text
+assert client.post('/v27/factions/vehicles/checkout',headers=h,json={'model_id':'police_sedan'}).status_code==409
+active=client.get('/v27/factions/fleet',headers=h).json()['active_checkout']
+assert active and active['model_id']=='police_sedan'
+lease_token=checkout.json()['lease_token']
+assert len(lease_token)==48
+assert client.post('/v27/factions/vehicles/return',headers=h,json={'lease_token':lease_token}).status_code==200
+assert client.post('/v27/factions/vehicles/return',headers=h,json={'lease_token':lease_token}).status_code==404
+# Unit-bound SWAT fleet requires both the SWAT unit and a passed qualification.
+with SessionLocal() as db:
+    m=db.get(FactionMembership,account.id); m.rank=7
+    u=db.get(FactionMemberUnit,account.id); u.unit_id='swat'
+    db.commit()
+assert client.post('/v27/factions/vehicles/checkout',headers=h,json={'model_id':'swat_van'}).status_code==403
+# A faction commander can manage only lower-ranked members while on duty.
+target_response=client.post('/auth/register',json={'email':'junior@test.invalid','password':'JuniorPass!123','display_name':'Junior'})
+assert target_response.status_code==200
+target_account_id=target_response.json()['account']['id'] if 'account' in target_response.json() else 2
+with SessionLocal() as db:
+    leader=db.get(FactionMembership,account.id); leader.rank=13; leader.on_duty=True
+    db.add(FactionMembership(account_id=target_account_id,faction_id='police',rank=1,on_duty=False))
+    db.commit()
+assert client.patch('/v27/factions/members/rank',headers=h,json={'account_id':target_account_id,'rank':2}).status_code==200
+assert client.patch('/v27/factions/members/unit',headers=h,json={'account_id':target_account_id,'unit_id':'traffic'}).status_code==200
+# Specialist police teams are distinct command assignments with rank-band enforcement.
+with SessionLocal() as db:
+    junior=db.get(FactionMembership,target_account_id); junior.rank=5
+    db.commit()
+assert client.patch('/v27/factions/members/unit',headers=h,json={'account_id':target_account_id,'unit_id':'fto'}).status_code==200
+assert client.get('/factions/membership',headers={'Authorization':'Bearer '+target_response.json()['access_token']}).json()['unit_id']=='fto'
+assert client.patch('/v27/factions/members/unit',headers=h,json={'account_id':target_account_id,'unit_id':'swat'}).status_code==400
+with SessionLocal() as db:
+    junior=db.get(FactionMembership,target_account_id); junior.rank=7
+    db.commit()
+assert client.patch('/v27/factions/members/unit',headers=h,json={'account_id':target_account_id,'unit_id':'swat'}).status_code==200
+assert client.patch('/v27/factions/members/unit',headers=h,json={'account_id':target_account_id,'unit_id':'ufs'}).status_code==400
+with SessionLocal() as db:
+    junior=db.get(FactionMembership,target_account_id); junior.rank=9
+    db.commit()
+assert client.patch('/v27/factions/members/unit',headers=h,json={'account_id':target_account_id,'unit_id':'ufs'}).status_code==200
+assert client.patch('/v27/factions/members/rank',headers=h,json={'account_id':target_account_id,'rank':13}).status_code==403
+# The gang hideout uses the actual V24 gang membership rather than a fake faction membership.
+with SessionLocal() as db:
+    db.execute(text("INSERT INTO v24_gangs(name,tag,owner_account_id,headquarters_key,created_at) VALUES('Test Crew','TST',:aid,'safehouse_1',100)"),{'aid':account.id})
+    gang_id=db.execute(text("SELECT id FROM v24_gangs WHERE tag='TST'")).scalar_one()
+    db.execute(text("INSERT INTO v24_gang_members(gang_id,account_id,rank,joined_at,active) VALUES(:g,:a,'leader',100,1)"),{'g':gang_id,'a':account.id})
+    db.commit()
+gang=client.get('/v27/factions/facility/gang',headers=h)
+assert gang.status_code==200 and gang.json()['membership_source']=='v24_gang_members'
+assert next(x for x in gang.json()['rooms'] if x['id']=='leader_room')['allowed'] is True
+with SessionLocal() as db:
+    db.execute(text("INSERT INTO v24_court_roles(account_id,role,license_no,active) VALUES(:a,'judge','J-TEST-01',1)"),{'a':account.id})
+    db.commit()
+gov=client.get('/v27/factions/facility/government',headers=h)
+assert gov.status_code==200 and gov.json()['membership_source']=='v24_court_roles'
+assert next(x for x in gov.json()['rooms'] if x['id']=='judge_chambers')['allowed'] is True
+# Armored Guard fleet is denied until the required course and explicit command permit exist.
+guard_response=client.post('/auth/register',json={'email':'guard@test.invalid','password':'GuardPass!123','display_name':'GuardTest'})
+assert guard_response.status_code==200
+guard_token=guard_response.json()['access_token']; gh={'Authorization':'Bearer '+guard_token}
+with SessionLocal() as db:
+    guard_account=db.scalar(select(Account).where(Account.email=='guard@test.invalid'))
+    db.add(FactionMembership(account_id=guard_account.id,faction_id='republican_guard',rank=10,on_duty=True))
+    db.add(FactionMemberUnit(account_id=guard_account.id,unit_id='heavy_vehicles'))
+    db.add(V23FactionTraining(account_id=guard_account.id,faction_id='republican_guard',course_id='guard_security',score=3,passed=True))
+    db.commit()
+assert client.post('/v27/factions/vehicles/checkout',headers=gh,json={'model_id':'guard_armored'}).status_code==403
+with SessionLocal() as db:
+    db.add(FactionVehiclePermit(account_id=guard_account.id,vehicle_class='armored',granted_by=account.id,expires_at=9999999999,active=True))
+    db.commit()
+armored=client.post('/v27/factions/vehicles/checkout',headers=gh,json={'model_id':'guard_armored'})
+assert armored.status_code==200,armored.text
+assert client.post('/v27/factions/vehicles/return',headers=gh,json={'lease_token':armored.json()['lease_token']}).status_code==200
+print('PASS: faction facilities, rank-based room access, command rank/unit management, duty-gated fleet checkout, duplicate prevention, lease return, SWAT qualification, real gang/court membership and Guard armored-vehicle permit')

@@ -1,0 +1,120 @@
+"""Run with: PYTHONPATH=backend .testvenv/bin/python backend/tests/v19_test.py"""
+import os, tempfile
+from pathlib import Path
+_tmp = tempfile.TemporaryDirectory()
+os.environ["DATABASE_URL"] = "sqlite:///" + str(Path(_tmp.name) / "v19.db")
+os.environ["JWT_SECRET"] = "test-only-v19-secret-do-not-use-in-production"
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from app.main import app, SessionLocal, Account, Profile, OwnedVehicle, FactionMembership, VehicleSaleOffer
+client = TestClient(app)
+
+def register(email: str, display: str):
+    response = client.post('/auth/register', json={"email":email,"password":"StrongPass123!","display_name":display})
+    assert response.status_code == 200, response.text
+    return response.json()["access_token"], response.json()["account_id"]
+
+def headers(token: str):
+    return {"Authorization":"Bearer " + token}
+
+seller_token, seller_id = register("seller-v19@test.invalid", "SellerV19")
+buyer_token, buyer_id = register("buyer-v19@test.invalid", "BuyerV19")
+outsider_token, outsider_id = register("outsider-v19@test.invalid", "OutsiderV19")
+with SessionLocal() as db:
+    for account_id in (seller_id, buyer_id, outsider_id):
+        profile = db.scalar(select(Profile).where(Profile.account_id==account_id))
+        profile.bank = 500000
+    db.commit()
+
+# Catalog contains materially different categories, while official fleet models cannot be bought by civilians.
+catalog = client.get('/vehicles/catalog')
+assert catalog.status_code == 200 and len(catalog.json()) >= 20
+assert {"economy_hatch","sport_coupe","luxury_sedan","offroad_4x4","sport_motorcycle","city_bus","cargo_truck"}.issubset({v["id"] for v in catalog.json()})
+assert client.post('/vehicles/buy',headers=headers(seller_token),json={"item_id":"police_sedan"}).status_code == 403
+bought=client.post('/vehicles/buy',headers=headers(seller_token),json={"item_id":"compact_sedan"})
+assert bought.status_code==200,bought.text
+vehicle_id=bought.json()["vehicle_id"]
+assert len(client.get('/vehicles/mine',headers=headers(seller_token)).json())==1
+assert client.post(f'/vehicles/{vehicle_id}/spawn',headers=headers(outsider_token)).status_code==404
+
+# Server issues a unique drive token and rejects a duplicate spawn or forged movement token.
+spawn=client.post(f'/vehicles/{vehicle_id}/spawn',headers=headers(seller_token))
+assert spawn.status_code==200,spawn.text
+lease=spawn.json()["lease_token"]
+position=spawn.json()["vehicle"]["position"]
+assert len(lease)==48 and spawn.json()["vehicle"]["stored"] is False
+assert client.post(f'/vehicles/{vehicle_id}/spawn',headers=headers(seller_token)).status_code==409
+assert client.post(f'/vehicles/{vehicle_id}/state',headers=headers(seller_token),json={"lease_token":"x"*48,"x":position["x"],"y":position["y"],"z":position["z"],"heading":0,"speed":0}).status_code==409
+
+# A plausible short movement persists location, odometer and fuel on the server; teleport and client condition injection are rejected.
+state=client.post(f'/vehicles/{vehicle_id}/state',headers=headers(seller_token),json={"lease_token":lease,"x":position["x"]+8,"y":position["y"],"z":position["z"],"heading":0.2,"speed":10})
+assert state.status_code==200,state.text
+assert state.json()["odometer"]>0 and state.json()["fuel"]<100
+damage=client.post(f'/vehicles/{vehicle_id}/damage',headers=headers(seller_token),json={"lease_token":lease,"damage":3,"impact_speed":10})
+assert damage.status_code==200 and damage.json()["health"]==970,damage.text
+assert client.post(f'/vehicles/{vehicle_id}/damage',headers=headers(seller_token),json={"lease_token":lease,"damage":3,"impact_speed":90}).status_code==400
+teleport=client.post(f'/vehicles/{vehicle_id}/state',headers=headers(seller_token),json={"lease_token":lease,"x":9000,"y":0,"z":9000,"heading":0,"speed":10,"health":1,"fuel":0})
+assert teleport.status_code==409,teleport.text
+
+# Store, upgrade, custom color/wheels/plate/extras and insurance are persisted and charged server-side.
+stored=client.post(f'/vehicles/{vehicle_id}/store',headers=headers(seller_token),json={"lease_token":lease})
+assert stored.status_code==200 and stored.json()["vehicle"]["locked"] is True
+custom=client.patch(f'/vehicles/{vehicle_id}/customize',headers=headers(seller_token),json={"color":"#12ABEF","wheel_style":"sport","plate":"WISE-19","extras":["roof_rack"]})
+assert custom.status_code==200,custom.text
+assert custom.json()["vehicle"]["color"]=="#12ABEF" and custom.json()["vehicle"]["plate"]=="WISE-19"
+upgrade=client.post(f'/vehicles/{vehicle_id}/upgrade',headers=headers(seller_token),json={"upgrade":"engine"})
+assert upgrade.status_code==200 and upgrade.json()["level"]==1
+insurance=client.post(f'/vehicles/{vehicle_id}/insurance',headers=headers(seller_token),json={"action":"renew"})
+assert insurance.status_code==200 and insurance.json()["insurance_until"]>0
+with SessionLocal() as db:
+    vehicle=db.get(OwnedVehicle,vehicle_id)
+    vehicle.health=500
+    db.commit()
+claim=client.post(f'/vehicles/{vehicle_id}/insurance',headers=headers(seller_token),json={"action":"claim"})
+assert claim.status_code==200 and claim.json()["health"]==1000 and claim.json()["stored"] is True
+
+# Faction garage is limited to approved members on duty, and each member gets one active time-limited fleet lease.
+assert client.get('/factions/garage',headers=headers(outsider_token)).status_code==403
+with SessionLocal() as db:
+    db.add(FactionMembership(account_id=seller_id,faction_id="police",rank=2,on_duty=True))
+    db.commit()
+fleet=client.get('/factions/garage',headers=headers(seller_token))
+assert fleet.status_code==200 and "police_sedan" in [v["id"] for v in fleet.json()["vehicles"]]
+assert client.post('/factions/garage/dispatch',headers=headers(seller_token),json={"model_id":"army_suv"}).status_code==403
+lease_response=client.post('/factions/garage/dispatch',headers=headers(seller_token),json={"model_id":"police_sedan"})
+assert lease_response.status_code==200,lease_response.text
+assert client.post('/factions/garage/dispatch',headers=headers(seller_token),json={"model_id":"police_suv"}).status_code==409
+assert client.post('/factions/garage/return',headers=headers(seller_token),json={"lease_token":lease_response.json()["lease_token"]}).status_code==200
+
+# A pending sale offer is not a transfer: both the exact seller and buyer must confirm before escrowed settlement.
+offer_response=client.post(f'/vehicles/{vehicle_id}/sale-offers',headers=headers(seller_token),json={"buyer_account_id":buyer_id,"price":45000})
+assert offer_response.status_code==200,offer_response.text
+offer_id=offer_response.json()["offer_id"]
+assert client.post(f'/vehicles/sale-offers/{offer_id}/confirm',headers=headers(outsider_token)).status_code==403
+buyer_confirm=client.post(f'/vehicles/sale-offers/{offer_id}/confirm',headers=headers(buyer_token))
+assert buyer_confirm.status_code==200 and buyer_confirm.json()["status"]=="pending"
+with SessionLocal() as db:
+    current=db.get(OwnedVehicle,vehicle_id)
+    assert current.owner_account_id==seller_id
+seller_confirm=client.post(f'/vehicles/sale-offers/{offer_id}/confirm',headers=headers(seller_token))
+assert seller_confirm.status_code==200 and seller_confirm.json()["status"]=="completed" and seller_confirm.json()["owner_account_id"]==buyer_id
+assert client.get('/vehicles/mine',headers=headers(seller_token)).json()==[]
+new_owner=client.get('/vehicles/mine',headers=headers(buyer_token)).json()
+assert len(new_owner)==1 and new_owner[0]["id"]==vehicle_id and new_owner[0]["locked"] is True
+assert client.post(f'/vehicles/{vehicle_id}/spawn',headers=headers(seller_token)).status_code==404
+buyer_spawn=client.post(f'/vehicles/{vehicle_id}/spawn',headers=headers(buyer_token))
+assert buyer_spawn.status_code==200
+assert client.post(f'/vehicles/{vehicle_id}/store',headers=headers(buyer_token),json={"lease_token":buyer_spawn.json()["lease_token"]}).status_code==200
+auction=client.post('/auction/listings',headers=headers(buyer_token),json={"item_type":"vehicle","item_id":vehicle_id,"title":"V19 test car","start_price":30000,"buy_now_price":50000,"duration_hours":24})
+assert auction.status_code==200,auction.text
+auction_id=auction.json()["listing_id"]
+assert client.post(f'/vehicles/{vehicle_id}/spawn',headers=headers(buyer_token)).status_code==409
+assert client.post(f'/vehicles/{vehicle_id}/sale-offers',headers=headers(buyer_token),json={"buyer_account_id":seller_id,"price":30000}).status_code==409
+assert client.post('/auction/listings',headers=headers(seller_token),json={"item_type":"vehicle","item_id":vehicle_id,"title":"forged seller listing","start_price":1000}).status_code==404
+auction_buy=client.post(f'/auction/listings/{auction_id}/buy-now',headers=headers(outsider_token))
+assert auction_buy.status_code==200,auction_buy.text
+with SessionLocal() as db:
+    current=db.get(OwnedVehicle,vehicle_id)
+    assert current.owner_account_id==outsider_id and current.stored is True and current.lease_token is None
+print('PASS V19: catalog, faction-only restriction, purchase, owner isolation, lease/movement validation, fuel/odometer/collision damage, service/customization/insurance, faction duty leases, dual-confirm sale, locked vehicle auction and buy-now transfer')
+_tmp.cleanup()

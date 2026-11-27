@@ -1,0 +1,69 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes: ["wise_redisdata:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: wisecity
+      POSTGRES_USER: wiseadmin
+      POSTGRES_PASSWORD: CHANGE_THIS_DB_PASSWORD
+    volumes: ["wise_pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wiseadmin -d wisecity"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://wiseadmin:CHANGE_THIS_DB_PASSWORD@db:5432/wisecity
+      JWT_SECRET: CHANGE_THIS_TO_A_LONG_RANDOM_SECRET
+      TOKEN_TTL_SECONDS: 86400
+      REDIS_URL: redis://redis:6379/0
+      GAME_SERVER_ID: main
+      LIVEKIT_URL: ws://livekit:7880
+      LIVEKIT_API_KEY: CHANGE_THIS_LIVEKIT_KEY
+      LIVEKIT_API_SECRET: CHANGE_THIS_LIVEKIT_SECRET
+      TURN_PUBLIC_HOST: voice.wisecity.example
+      TURN_SHARED_SECRET: CHANGE_ME_TURN_SHARED_SECRET
+    ports: ["8000:8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+  livekit:
+    image: livekit/livekit-server:v1.9.0
+    command: ["--config", "/etc/livekit.yaml"]
+    volumes:
+      - ../voice/livekit.yaml:/etc/livekit.yaml:ro
+    environment:
+      LIVEKIT_KEYS: "CHANGE_THIS_LIVEKIT_KEY: CHANGE_THIS_LIVEKIT_SECRET"
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+    depends_on:
+      redis:
+        condition: service_healthy
+  coturn:
+    image: coturn/coturn:4.6.3
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    volumes:
+      - ../voice/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    ports:
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "49152-49252:49152-49252/udp"
+volumes:
+  wise_pgdata:
+  wise_redisdata:

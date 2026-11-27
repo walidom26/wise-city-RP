@@ -1,0 +1,917 @@
+extends Node3D
+## WISE CITY humanoid visual system.
+## Uses one shared Skeleton3D so local players, remote players and pedestrians
+## all animate consistently. A licensed GLB can still replace this fallback.
+
+var skeleton: Skeleton3D
+var bone_ids: Dictionary = {}
+var motion_amount := 0.0
+var animation_clock := 0.0
+var grounded := true
+var animation_state := "idle"
+var surface_normal := Vector3.UP
+var lod_level := 0
+var _surface_basis := Basis.IDENTITY
+var external_model_active := false
+var external_skeleton: Skeleton3D
+var external_bones: Dictionary = {}
+var external_bind_pose: Dictionary = {}
+var external_arm_rest_rotations: Dictionary = {}
+var skin_material: StandardMaterial3D
+var outfit_material: StandardMaterial3D
+var pants_material: StandardMaterial3D
+var dark_material: StandardMaterial3D
+var hair_material: StandardMaterial3D
+var hair_mesh: MeshInstance3D
+var eye_left: MeshInstance3D
+var eye_right: MeshInstance3D
+var external_cosmetics: Node3D
+var external_top: MeshInstance3D
+var external_bottom: MeshInstance3D
+var external_shoes_left: MeshInstance3D
+var external_shoes_right: MeshInstance3D
+var external_hat: MeshInstance3D
+var external_glasses: Node3D
+var external_body_type := "average"
+var external_age_group := "adult"
+var external_outfit: Dictionary = {}
+var hair_style_enabled := true
+var police_uniform_nodes: Array[Node3D] = []
+var police_uniform_signature := ""
+var police_uniform_active := false
+var official_uniform_nodes: Array[Node3D] = []
+var official_uniform_signature := ""
+var official_uniform_active := false
+const POLICE_UNIFORM_REGISTRY = preload("res://scripts/systems/police_uniform_registry.gd")
+const FACTION_UNIFORM_REGISTRY = preload("res://scripts/systems/faction_uniform_registry.gd")
+const DEFAULT_CHARACTER_MODEL_PATH := "res://assets/models/player_humanoid.glb"
+const GENERATED_POLICE_MODEL_PATH := "res://assets/models/wise_city_patrol_officer_rigged.glb"
+const EXTERNAL_MODEL_GAME_HEIGHT_SCALE := 1.65
+var current_external_model_path := ""
+var generated_police_model_active := false
+var gender := "male"
+var variant_index := 0
+var _built := false
+
+const SKIN_TONES := [Color("#f0c7a8"), Color("#c98f6d"), Color("#9b644b"), Color("#684638"), Color("#4a3026")]
+const OUTFITS := [Color("#173d51"), Color("#6b3546"), Color("#2d5d4e"), Color("#4b4a61"), Color("#8a5b2a"), Color("#26313a")]
+const HAIR_COLORS := [Color("#17191d"), Color("#513426"), Color("#a97942"), Color("#d5b45c"), Color("#8b392d")]
+
+func _ready() -> void:
+    var model_path := DEFAULT_CHARACTER_MODEL_PATH
+    if ResourceLoader.exists(model_path):
+        var packed_model := load(model_path) as PackedScene
+        if packed_model:
+            var imported_model := packed_model.instantiate()
+            imported_model.name = "ImportedHumanoidModel"
+            add_child(imported_model)
+            external_model_active = true
+            current_external_model_path = model_path
+            external_skeleton = find_child("Skeleton3D", true, false) as Skeleton3D
+            if external_skeleton:
+                _index_external_bones()
+                _apply_external_relaxed_pose()
+                _build_external_cosmetics()
+            _built = true
+            set_variant(variant_index)
+            return
+    _build_materials()
+    _build_skeleton()
+    _build_visual_parts()
+    _apply_hair_mesh()
+    _built = true
+    set_variant(variant_index)
+
+func use_police_generated_model(enabled: bool) -> void:
+    var target_path := GENERATED_POLICE_MODEL_PATH if enabled else DEFAULT_CHARACTER_MODEL_PATH
+    if current_external_model_path == target_path and _built:
+        return
+    _clear_police_uniform()
+    for child in get_children():
+        child.free()
+    skeleton = null
+    external_skeleton = null
+    external_cosmetics = null
+    external_top = null
+    external_bottom = null
+    external_shoes_left = null
+    external_shoes_right = null
+    external_hat = null
+    external_glasses = null
+    external_bones.clear()
+    external_bind_pose.clear()
+    external_arm_rest_rotations.clear()
+    police_uniform_signature = ""
+    police_uniform_active = false
+    external_model_active = false
+    generated_police_model_active = false
+    current_external_model_path = ""
+    _built = false
+    if ResourceLoader.exists(target_path):
+        var packed_model := load(target_path) as PackedScene
+        if packed_model:
+            var imported_model := packed_model.instantiate()
+            imported_model.name = "GeneratedPolicePatrolCharacter" if enabled else "ImportedHumanoidModel"
+            add_child(imported_model)
+            external_model_active = true
+            external_skeleton = find_child("Skeleton3D", true, false) as Skeleton3D
+            current_external_model_path = target_path
+            generated_police_model_active = enabled
+            if external_skeleton:
+                _index_external_bones()
+                _apply_external_relaxed_pose()
+                if not enabled:
+                    _build_external_cosmetics()
+            _built = true
+            set_variant(variant_index)
+            return
+    push_warning("Could not load character model: " + target_path + "; using procedural fallback.")
+    _build_materials()
+    _build_skeleton()
+    _build_visual_parts()
+    _apply_hair_mesh()
+    _built = true
+    set_variant(variant_index)
+
+func set_variant(index: int) -> void:
+    variant_index = absi(index)
+    gender = "female" if variant_index % 2 == 1 else "male"
+    if not _built:
+        return
+    if external_model_active:
+        _apply_external_variant()
+        _apply_body_shape()
+        return
+    skin_material.albedo_color = SKIN_TONES[variant_index % SKIN_TONES.size()]
+    outfit_material.albedo_color = OUTFITS[(variant_index * 3) % OUTFITS.size()]
+    pants_material.albedo_color = OUTFITS[(variant_index + 2) % OUTFITS.size()].darkened(0.25)
+    hair_material.albedo_color = HAIR_COLORS[(variant_index * 2) % HAIR_COLORS.size()]
+    _apply_body_shape()
+
+func apply_appearance(data: Dictionary) -> void:
+    if not _built:
+        return
+    if external_model_active:
+        gender = str(data.get("gender", gender))
+        external_body_type = str(data.get("body_type", data.get("outfit", {}).get("body_type", external_body_type)))
+        external_age_group = str(data.get("age_group", data.get("outfit", {}).get("age_group", external_age_group)))
+        external_outfit = data.get("outfit", {}).duplicate(true)
+        _apply_external_outfit()
+        _apply_body_shape()
+        return
+    gender = str(data.get("gender", gender))
+    var skin_colors := {"light":SKIN_TONES[0], "medium":SKIN_TONES[2], "dark":SKIN_TONES[3]}
+    skin_material.albedo_color = skin_colors.get(str(data.get("skin_tone", "medium")), SKIN_TONES[2])
+    var outfit: Dictionary = data.get("outfit", {})
+    var outfit_colors := {"street_jacket":OUTFITS[0], "shirt":OUTFITS[2], "hoodie":OUTFITS[3], "dress":OUTFITS[1]}
+    outfit_material.albedo_color = outfit_colors.get(str(outfit.get("top", "street_jacket")), OUTFITS[0])
+    pants_material.albedo_color = OUTFITS[5]
+    var hair_index := ["black", "brown", "blonde", "red"].find(str(data.get("hair_color", "black")))
+    hair_material.albedo_color = HAIR_COLORS[hair_index] if hair_index >= 0 else HAIR_COLORS[0]
+    var hair_style := str(data.get("hair_style", "short"))
+    hair_style_enabled = hair_style != "bald"
+    hair_mesh.visible = hair_style_enabled
+    hair_mesh.scale = Vector3(1.0, 0.55, 1.0) if hair_style == "short" else (Vector3(1.08, 0.9, 1.0) if hair_style == "long" else Vector3(1.0, 0.72, 1.0))
+    _apply_body_shape()
+
+func _apply_body_shape() -> void:
+    if external_model_active:
+        var body_scale := Vector3(1.0, 1.0, 1.0)
+        match external_body_type:
+            "slim": body_scale = Vector3(0.92, 1.02, 0.92)
+            "athletic": body_scale = Vector3(1.06, 1.03, 1.04)
+            "curvy": body_scale = Vector3(1.08, 1.0, 1.06)
+            "stocky": body_scale = Vector3(1.12, 0.96, 1.12)
+        if gender == "female":
+            body_scale.x *= 0.97
+        match external_age_group:
+            "young": body_scale.y *= 0.97
+            "mature": body_scale.y *= 1.01
+            "senior": body_scale.y *= 0.98
+        # The included GLB is authored at roughly 1 m tall while the gameplay
+        # capsule is 1.85 m. Scale the real rig to a human gameplay height.
+        scale = body_scale * EXTERNAL_MODEL_GAME_HEIGHT_SCALE
+        return
+    scale = Vector3(0.94, 1.0, 0.94) if gender == "female" else Vector3(1.0, 1.0, 1.0)
+    var torso := get_node_or_null("WISE_Humanoid_Skeleton/ChestAttachment/ChestClothing") as MeshInstance3D
+    if torso:
+        torso.scale = Vector3(1.04, 0.94, 0.94) if gender == "female" else Vector3(1.0, 1.0, 1.0)
+    var head := get_node_or_null("WISE_Humanoid_Skeleton/HeadAttachment/Head") as MeshInstance3D
+    if head:
+        head.scale = Vector3(0.94, 1.0, 0.94) if gender == "female" else Vector3(1.0, 1.0, 1.0)
+
+func _apply_hair_mesh() -> void:
+    var attachment := skeleton.get_node_or_null("HeadAttachment") as BoneAttachment3D
+    if not attachment:
+        return
+    hair_mesh = MeshInstance3D.new()
+    hair_mesh.name = "HairStyle"
+    var mesh := SphereMesh.new()
+    mesh.radius = 0.225
+    mesh.height = 0.18
+    hair_mesh.mesh = mesh
+    hair_mesh.position = Vector3(0, 0.14, 0)
+    hair_material = StandardMaterial3D.new()
+    hair_material.roughness = 0.76
+    hair_mesh.material_override = hair_material
+    attachment.add_child(hair_mesh)
+    eye_left = _make_eye(attachment, "EyeLeft", Vector3(-0.075, 0.02, -0.19))
+    eye_right = _make_eye(attachment, "EyeRight", Vector3(0.075, 0.02, -0.19))
+    var nose := MeshInstance3D.new()
+    nose.name = "Nose"
+    var nose_mesh := SphereMesh.new()
+    nose_mesh.radius = 0.035
+    nose_mesh.height = 0.07
+    nose.mesh = nose_mesh
+    nose.position = Vector3(0, -0.015, -0.205)
+    nose.material_override = skin_material
+    attachment.add_child(nose)
+
+func _external_material(color: Color, roughness := 0.78, metallic := 0.0) -> StandardMaterial3D:
+    var material := StandardMaterial3D.new()
+    material.albedo_color = color
+    material.roughness = roughness
+    material.metallic = metallic
+    return material
+
+func _external_bone_attachment(bone_name: String, node_name: String) -> BoneAttachment3D:
+    if not external_skeleton or external_skeleton.find_bone(bone_name) < 0:
+        return null
+    var attachment := BoneAttachment3D.new()
+    attachment.name = node_name + "Attachment"
+    attachment.bone_name = bone_name
+    external_skeleton.add_child(attachment)
+    return attachment
+
+func _cosmetic_capsule(parent: Node, node_name: String, radius: float, height: float, position: Vector3, color: Color) -> MeshInstance3D:
+    var item := MeshInstance3D.new()
+    item.name = node_name
+    var mesh := CapsuleMesh.new()
+    mesh.radius = radius
+    mesh.height = height
+    item.mesh = mesh
+    item.position = position
+    item.material_override = _external_material(color)
+    parent.add_child(item)
+    return item
+
+func _build_external_cosmetics() -> void:
+    external_cosmetics = Node3D.new()
+    external_cosmetics.name = "ChangeableClothingAndAccessories"
+    add_child(external_cosmetics)
+    var torso := _external_bone_attachment("Spine02", "OutfitTorso")
+    if torso:
+        external_top = _cosmetic_capsule(torso, "TopLayer", 0.22, 0.58, Vector3(0, -0.02, 0), OUTFITS[0])
+    var waist := _external_bone_attachment("Waist", "OutfitWaist")
+    if waist:
+        external_bottom = _cosmetic_capsule(waist, "BottomLayer", 0.20, 0.40, Vector3(0, -0.12, 0), Color("#202633"))
+    var left_foot := _external_bone_attachment("L_Foot", "OutfitLeftFoot")
+    var right_foot := _external_bone_attachment("R_Foot", "OutfitRightFoot")
+    if left_foot:
+        external_shoes_left = _cosmetic_box(left_foot, "ShoeL", Vector3(0.12, 0.08, 0.24), Vector3(0, 0, -0.045), Color("#141a22"))
+    if right_foot:
+        external_shoes_right = _cosmetic_box(right_foot, "ShoeR", Vector3(0.12, 0.08, 0.24), Vector3(0, 0, -0.045), Color("#141a22"))
+    var head := _external_bone_attachment("Head", "OutfitHead")
+    if head:
+        external_hat = _cosmetic_box(head, "Hat", Vector3(0.30, 0.08, 0.30), Vector3(0, 0.12, 0), Color("#1a222b"))
+        external_glasses = Node3D.new()
+        external_glasses.name = "Glasses"
+        var glasses_left := _cosmetic_box(external_glasses, "LensL", Vector3(0.075, 0.04, 0.018), Vector3(-0.06, 0.01, -0.14), Color("#10161d"))
+        var glasses_right := _cosmetic_box(external_glasses, "LensR", Vector3(0.075, 0.04, 0.018), Vector3(0.06, 0.01, -0.14), Color("#10161d"))
+        external_glasses.position = Vector3.ZERO
+        head.add_child(external_glasses)
+
+func _cosmetic_box(parent: Node, node_name: String, size: Vector3, position: Vector3, color: Color) -> MeshInstance3D:
+    var item := MeshInstance3D.new()
+    item.name = node_name
+    var mesh := BoxMesh.new()
+    mesh.size = size
+    item.mesh = mesh
+    item.position = position
+    item.material_override = _external_material(color)
+    parent.add_child(item)
+    return item
+
+func _set_cosmetic_color(item: MeshInstance3D, color: Color) -> void:
+    if item and item.material_override is StandardMaterial3D:
+        (item.material_override as StandardMaterial3D).albedo_color = color
+
+func _apply_external_variant() -> void:
+    external_body_type = ["slim", "average", "athletic", "curvy", "stocky"][variant_index % 5]
+    external_age_group = ["young", "adult", "mature", "senior"][variant_index % 4]
+    external_outfit = {"top":["street_jacket", "shirt", "hoodie", "vest"][variant_index % 4], "bottom":["denim", "cargo", "formal"][variant_index % 3], "shoes":["sneakers", "leather", "boots"][variant_index % 3], "hat":"none", "accessory":"none"}
+    _apply_external_outfit()
+
+func _apply_external_outfit() -> void:
+    if not external_model_active:
+        return
+    var top_colors := {"street_jacket":Color("#173d51"), "shirt":Color("#e5e1d5"), "hoodie":Color("#4b4a61"), "vest":Color("#2d5d4e")}
+    var bottom_colors := {"denim":Color("#26364c"), "cargo":Color("#5c513d"), "formal":Color("#171b25")}
+    var shoe_colors := {"sneakers":Color("#e8e8e4"), "leather":Color("#3b2117"), "boots":Color("#15181b")}
+    _set_cosmetic_color(external_top, top_colors.get(str(external_outfit.get("top", "street_jacket")), Color("#173d51")))
+    _set_cosmetic_color(external_bottom, bottom_colors.get(str(external_outfit.get("bottom", "denim")), Color("#26364c")))
+    var shoe_color: Color = shoe_colors.get(str(external_outfit.get("shoes", "sneakers")), Color("#e8e8e4"))
+    _set_cosmetic_color(external_shoes_left, shoe_color)
+    _set_cosmetic_color(external_shoes_right, shoe_color)
+    if external_hat:
+        external_hat.visible = str(external_outfit.get("hat", "none")) != "none"
+        _set_cosmetic_color(external_hat, Color("#26313a"))
+    if external_glasses:
+        external_glasses.visible = str(external_outfit.get("accessory", "none")) == "glasses"
+
+func apply_police_uniform(rank: int, requested_unit: String = "", on_duty: bool = true, leadership_role: String = "", irc_badge: String = "") -> void:
+    if not _built or not external_model_active or not external_skeleton:
+        return
+    var uniform: Dictionary = POLICE_UNIFORM_REGISTRY.get_uniform(rank, requested_unit, on_duty, leadership_role, irc_badge)
+    # Include every visual assignment in the cache key. A reassignment must rebuild patches.
+    var signature := "%s:%d:%s:%s:%s:%s:%s" % [uniform.team, uniform.rank, uniform.unit_id, uniform.irc_badge, str(uniform.leadership_stars), leadership_role.strip_edges().to_lower(), str(on_duty)]
+    if signature != police_uniform_signature:
+        _clear_police_uniform()
+        police_uniform_signature = signature
+        police_uniform_active = on_duty
+        if on_duty:
+            _build_police_uniform(uniform)
+    else:
+        police_uniform_active = on_duty
+    for item in police_uniform_nodes:
+        if is_instance_valid(item):
+            item.visible = on_duty
+    if external_top:
+        external_top.visible = not on_duty
+    if external_bottom:
+        external_bottom.visible = not on_duty
+    if external_shoes_left:
+        external_shoes_left.visible = not on_duty
+    if external_shoes_right:
+        external_shoes_right.visible = not on_duty
+    if external_hat and uniform.team in ["swat", "ufs"]:
+        external_hat.visible = false
+
+func apply_official_uniform(data: Dictionary) -> void:
+    if not _built or not external_model_active or not external_skeleton:
+        return
+    var uniform: Dictionary = FACTION_UNIFORM_REGISTRY.resolve(data)
+    var faction := str(uniform.get("faction_id", "civilian"))
+    if faction == "police":
+        clear_official_uniform()
+        apply_police_uniform(int(uniform.get("rank", 0)), str(uniform.get("unit_id", "")), bool(uniform.get("on_duty", false)), str(data.get("leadership_role", "")), str(data.get("irc_badge", "")))
+        return
+    _clear_police_uniform()
+    police_uniform_signature = ""
+    if uniform.official:
+        var signature := str(uniform.get("id", ""))
+        if signature != official_uniform_signature:
+            clear_official_uniform()
+            official_uniform_signature = signature
+            official_uniform_active = true
+            _build_faction_uniform(uniform)
+    else:
+        clear_official_uniform()
+    for item in official_uniform_nodes:
+        if is_instance_valid(item): item.visible = official_uniform_active
+    _set_civilian_cosmetics_visible(not official_uniform_active)
+
+func clear_official_uniform() -> void:
+    _clear_official_uniform()
+    official_uniform_signature = ""
+    official_uniform_active = false
+    _set_civilian_cosmetics_visible(true)
+
+func _clear_official_uniform() -> void:
+    for item in official_uniform_nodes:
+        if is_instance_valid(item): item.free()
+    official_uniform_nodes.clear()
+
+func _set_civilian_cosmetics_visible(enabled: bool) -> void:
+    if external_top: external_top.visible = enabled
+    if external_bottom: external_bottom.visible = enabled
+    if external_shoes_left: external_shoes_left.visible = enabled
+    if external_shoes_right: external_shoes_right.visible = enabled
+    if external_hat: external_hat.visible = enabled and str(external_outfit.get("hat", "none")) != "none"
+    if external_glasses: external_glasses.visible = enabled and str(external_outfit.get("accessory", "none")) == "glasses"
+
+func _official_attachment(bone_name: String, node_name: String) -> BoneAttachment3D:
+    if external_skeleton.find_bone(bone_name) < 0: return null
+    var attachment := BoneAttachment3D.new()
+    attachment.name = node_name
+    attachment.bone_name = bone_name
+    external_skeleton.add_child(attachment)
+    official_uniform_nodes.append(attachment)
+    return attachment
+
+func _build_faction_uniform(uniform: Dictionary) -> void:
+    var base: Color = uniform.get("base", Color("#26313a"))
+    var gear: Color = uniform.get("gear", Color("#172027"))
+    var accent: Color = uniform.get("accent", Color("#d5b25d"))
+    var chest := _official_attachment("Spine02", "OfficialUniformChest")
+    var waist := _official_attachment("Waist", "OfficialUniformWaist")
+    var head := _official_attachment("Head", "OfficialUniformHead")
+    if chest:
+        _uniform_box(chest, "FactionOuterShirt", Vector3(0.245, 0.31, 0.035), Vector3(0, -0.01, -0.045), base, 0.02, 0.88)
+        _uniform_box(chest, "FactionCollar", Vector3(0.13, 0.025, 0.055), Vector3(0, 0.135, -0.065), accent, 0.05, 0.62)
+        _uniform_box(chest, "FactionNamePlate", Vector3(0.12, 0.022, 0.012), Vector3(0.06, 0.08, -0.073), Color("#e3e0d2"), 0.0, 0.7)
+        _uniform_box(chest, "FactionEmblem", Vector3(0.055, 0.065, 0.012), Vector3(-0.085, 0.08, -0.073), accent, 0.45, 0.42)
+        if bool(uniform.get("vest", false)) or str(uniform.get("mission_profile", "")).contains("operations") or str(uniform.get("mission_profile", "")).contains("field"):
+            _uniform_box(chest, "MissionVest", Vector3(0.265, 0.27, 0.045), Vector3(0, -0.02, -0.075), gear, 0.04, 0.92)
+            for pouch_index in range(3):
+                _uniform_box(chest, "MissionPouch_%d" % pouch_index, Vector3(0.045, 0.06, 0.025), Vector3(-0.09 + pouch_index * 0.09, -0.11, -0.105), gear.darkened(0.12), 0.0, 0.9)
+    if waist:
+        _uniform_box(waist, "FactionDutyBelt", Vector3(0.285, 0.045, 0.05), Vector3(0, -0.045, -0.075), gear, 0.12, 0.72)
+        _uniform_box(waist, "FactionBuckle", Vector3(0.045, 0.03, 0.014), Vector3(0, -0.045, -0.11), accent, 0.6, 0.38)
+    if head:
+        var head_type := str(uniform.get("head", "none"))
+        if head_type != "none":
+            var cover := _uniform_box(head, "FactionHeadCover", Vector3(0.27, 0.065, 0.25), Vector3(0, 0.105, 0), gear, 0.02, 0.86)
+            if head_type == "beret": cover.rotation.z = -0.18
+            if head_type == "helmet":
+                cover.scale = Vector3(1.12, 1.45, 1.12)
+    for bone_name in ["L_Hand", "R_Hand"]:
+        var hand := _official_attachment(bone_name, "OfficialUniformGlove_" + bone_name)
+        if hand: _uniform_box(hand, "ServiceGlove", Vector3(0.07, 0.075, 0.05), Vector3(0, -0.018, -0.014), gear, 0.0, 0.96)
+
+func clear_police_uniform() -> void:
+    _clear_police_uniform()
+    police_uniform_signature = ""
+    police_uniform_active = false
+    if external_top: external_top.visible = true
+    if external_bottom: external_bottom.visible = true
+    if external_shoes_left: external_shoes_left.visible = true
+    if external_shoes_right: external_shoes_right.visible = true
+    if external_hat: external_hat.visible = str(external_outfit.get("hat", "none")) != "none"
+
+func _clear_police_uniform() -> void:
+    for item in police_uniform_nodes:
+        if is_instance_valid(item):
+            item.free()
+    police_uniform_nodes.clear()
+
+func _uniform_attachment(bone_name: String, node_name: String) -> BoneAttachment3D:
+    if external_skeleton.find_bone(bone_name) < 0:
+        return null
+    var attachment := BoneAttachment3D.new()
+    attachment.name = node_name
+    attachment.bone_name = bone_name
+    external_skeleton.add_child(attachment)
+    police_uniform_nodes.append(attachment)
+    return attachment
+
+func _uniform_box(parent: Node, node_name: String, size: Vector3, pos: Vector3, color: Color, metallic: float = 0.0, roughness: float = 0.72) -> MeshInstance3D:
+    var item := MeshInstance3D.new()
+    item.name = node_name
+    var mesh := BoxMesh.new()
+    mesh.size = size
+    item.mesh = mesh
+    item.position = pos
+    var material := _external_material(color, roughness, metallic)
+    item.material_override = material
+    parent.add_child(item)
+    return item
+
+func _uniform_patch(parent: Node, node_name: String, pos: Vector3, size: Vector2, texture_path: String, base_color: Color) -> void:
+    var patch := Node3D.new()
+    patch.name = node_name
+    patch.position = pos
+    parent.add_child(patch)
+    var backing := _uniform_box(patch, "StitchedBacking", Vector3(size.x, size.y, 0.018), Vector3(0, 0, 0), base_color, 0.0, 0.95)
+    backing.rotation.y = PI
+    var face := MeshInstance3D.new()
+    face.name = "WovenInsignia"
+    var quad := QuadMesh.new()
+    quad.size = size * 0.88
+    face.mesh = quad
+    face.position.z = -0.012
+    face.rotation.y = PI
+    var material := StandardMaterial3D.new()
+    material.albedo_color = Color.WHITE
+    material.albedo_texture = load(texture_path) as Texture2D
+    material.roughness = 0.92
+    material.cull_mode = BaseMaterial3D.CULL_DISABLED
+    face.material_override = material
+    patch.add_child(face)
+    # Short, raised stitch bars at the four corners give the cloth patch a small relief edge.
+    for stitch_index in range(4):
+        var stitch := _uniform_box(patch, "EdgeStitch_%d" % stitch_index, Vector3(size.x * 0.12, 0.009, 0.008), Vector3((-1.0 if stitch_index % 2 == 0 else 1.0) * size.x * 0.34, (1.0 if stitch_index < 2 else -1.0) * size.y * 0.40, -0.014), Color("#d8cfaa"), 0.0, 0.88)
+        stitch.rotation.z = -0.3 if stitch_index % 2 == 0 else 0.3
+
+func _uniform_star_mesh(radius: float) -> ArrayMesh:
+    var points := PackedVector3Array()
+    for i in range(10):
+        var angle := -PI * 0.5 + float(i) * PI / 5.0
+        var r := radius if i % 2 == 0 else radius * 0.43
+        points.append(Vector3(cos(angle) * r, sin(angle) * r, 0.0))
+    var st := SurfaceTool.new()
+    st.begin(Mesh.PRIMITIVE_TRIANGLES)
+    for i in range(1, points.size() - 1):
+        st.add_vertex(Vector3.ZERO)
+        st.add_vertex(points[i])
+        st.add_vertex(points[i + 1])
+    st.generate_normals()
+    return st.commit()
+
+func _build_police_uniform(uniform: Dictionary) -> void:
+    if generated_police_model_active:
+        _build_generated_police_insignia(uniform)
+        return
+    var team := str(uniform.team)
+    var accent: Color = uniform.accent
+    var gear: Color = uniform.gear
+    var chest := _uniform_attachment("Spine02", "PoliceUniformChestAttachment")
+    var waist := _uniform_attachment("Waist", "PoliceUniformWaistAttachment")
+    var head := _uniform_attachment("Head", "PoliceUniformHeadAttachment")
+    var left_arm := _uniform_attachment("L_Upperarm", "PoliceUniformLeftSleeveAttachment")
+    var right_arm := _uniform_attachment("R_Upperarm", "PoliceUniformRightSleeveAttachment")
+    if chest:
+        # A fitted outer carrier for tactical teams; patrol/FTO/command retain the skinned base garment.
+        if bool(uniform.carrier):
+            _uniform_box(chest, "FittedPlateCarrier", Vector3(0.24, 0.31, 0.04), Vector3(0, -0.005, -0.04), gear, 0.08, 0.88)
+            _uniform_box(chest, "CarrierFrontPanel", Vector3(0.18, 0.22, 0.012), Vector3(0, -0.005, -0.064), gear.lightened(0.09), 0.03, 0.92)
+            for pouch_index in range(4):
+                var x := -0.065 + float(pouch_index) * 0.043
+                _uniform_box(chest, "CarrierUtilityPouch_%d" % pouch_index, Vector3(0.032, 0.052, 0.022), Vector3(x, -0.085, -0.078), gear.darkened(0.12), 0.02, 0.86)
+        else:
+            _uniform_box(chest, "UniformButtonPlacket", Vector3(0.022, 0.27, 0.008), Vector3(0, -0.01, -0.052), uniform.shirt.lightened(0.10), 0.0, 0.86)
+            if team == "command":
+                _uniform_box(chest, "CommandShoulderEpauletteL", Vector3(0.10, 0.025, 0.025), Vector3(-0.13, 0.11, -0.048), accent, 0.35, 0.48)
+                _uniform_box(chest, "CommandShoulderEpauletteR", Vector3(0.10, 0.025, 0.025), Vector3(0.13, 0.11, -0.048), accent, 0.35, 0.48)
+            if team == "fto":
+                _uniform_box(chest, "FTO_TrainingStripe", Vector3(0.30, 0.012, 0.008), Vector3(0, -0.17, -0.056), accent, 0.08, 0.62)
+        _uniform_patch(chest, "PoliceChestUnitPatch", Vector3(-0.10, 0.08, -0.094), Vector2(0.09, 0.11), "res://assets/police/patches/" + str(uniform.patch), gear)
+        _uniform_patch(chest, "PoliceRankInsignia", Vector3(0.10, 0.08, -0.094), Vector2(0.085, 0.10), "res://assets/police/patches/ranks/" + str(uniform.rank_patch), gear)
+        if bool(uniform.carrier):
+            _uniform_box(chest, "CarrierNamePlate", Vector3(0.19, 0.025, 0.012), Vector3(0, 0.13, -0.098), Color("#202a35"), 0.18, 0.55)
+        if team == "patrol" or team == "recruit" or team == "command":
+            _uniform_box(chest, "PoliceMetalBadge", Vector3(0.045, 0.06, 0.012), Vector3(0.08, 0.01, -0.062), accent, 0.78, 0.34)
+        if team == "command":
+            var stars := int(uniform.leadership_stars)
+            if stars > 0:
+                var leadership_file := "leader_three_stars.svg" if stars == 3 else ("deputy_first_two_stars.svg" if stars == 2 else "deputy_second_one_star.svg")
+                _uniform_patch(chest, "LeadershipRoleInsignia", Vector3(0.08, -0.17, -0.072), Vector2(0.08, 0.07), "res://assets/police/patches/leadership/" + leadership_file, gear)
+            for star_index in range(stars):
+                var star := MeshInstance3D.new()
+                star.name = "LeadershipGoldStar_%d" % star_index
+                star.mesh = _uniform_star_mesh(0.022)
+                star.position = Vector3(-0.032 + float(star_index) * 0.032, 0.13, -0.104)
+                var gold := _external_material(Color("#f2c85b"), 0.28, 0.75)
+                star.material_override = gold
+                chest.add_child(star)
+        if str(uniform.irc_badge) != "":
+            var irc_file := "irc_lime.svg" if str(uniform.irc_badge) == "lime" else "irc_gold.svg"
+            _uniform_patch(chest, "IRC_Badge", Vector3(-0.08, -0.17, -0.072), Vector2(0.08, 0.07), "res://assets/police/patches/" + irc_file, gear)
+    if left_arm:
+        _uniform_patch(left_arm, "PoliceSleeveUnitPatch", Vector3(0, 0.0, -0.052), Vector2(0.07, 0.09), "res://assets/police/patches/" + str(uniform.patch), gear)
+    if right_arm:
+        _uniform_patch(right_arm, "PoliceSleeveRankPatch", Vector3(0, 0.0, -0.052), Vector2(0.07, 0.09), "res://assets/police/patches/ranks/" + str(uniform.rank_patch), gear)
+        if str(uniform.irc_badge) != "":
+            var irc_arm_file := "irc_lime.svg" if str(uniform.irc_badge) == "lime" else "irc_gold.svg"
+            _uniform_patch(right_arm, "PoliceSleeveIRC", Vector3(0, -0.11, -0.048), Vector2(0.07, 0.06), "res://assets/police/patches/" + irc_arm_file, gear)
+    if waist:
+        var belt := MeshInstance3D.new()
+        belt.name = "DutyBelt"
+        var belt_mesh := BoxMesh.new()
+        belt_mesh.size = Vector3(0.27, 0.045, 0.055)
+        belt.mesh = belt_mesh
+        belt.position = Vector3(0, -0.045, -0.075)
+        belt.material_override = _external_material(Color("#101820"), 0.52, 0.22)
+        waist.add_child(belt)
+        _uniform_box(waist, "DutyBeltBuckle", Vector3(0.045, 0.03, 0.014), Vector3(0, -0.045, -0.11), accent, 0.72, 0.38)
+        for pouch_index in range(3):
+            var x := -0.13 + float(pouch_index) * 0.13
+            _uniform_box(waist, "DutyBeltPouch_%d" % pouch_index, Vector3(0.04, 0.05, 0.035), Vector3(x * 0.62, -0.045, -0.09), gear, 0.08, 0.84)
+        _uniform_box(waist, "RadioHolster", Vector3(0.045, 0.10, 0.04), Vector3(0.12, 0.015, -0.05), Color("#18232c"), 0.16, 0.56)
+    if head and bool(uniform.helmet):
+        var helmet := MeshInstance3D.new()
+        helmet.name = "TacticalHelmet"
+        var helmet_mesh := SphereMesh.new()
+        helmet_mesh.is_hemisphere = true
+        helmet.mesh = helmet_mesh
+        helmet.scale = Vector3(0.14, 0.07, 0.14)
+        # Head is a BoneAttachment3D: keep the helmet in head-local space so it
+        # follows animation instead of floating at a hard-coded world height.
+        helmet.position = Vector3(0, 0.105, 0.005)
+        helmet.material_override = _external_material(gear, 0.68, 0.08)
+        head.add_child(helmet)
+    for bone_name in ["L_Hand", "R_Hand"]:
+        var hand := _uniform_attachment(bone_name, "PoliceGlove_" + bone_name)
+        if hand and bool(uniform.carrier):
+            var glove := _uniform_box(hand, "TacticalGlove", Vector3(0.07, 0.075, 0.05), Vector3(0, -0.018, -0.014), gear, 0.0, 0.96)
+            glove.rotation.x = -0.15
+
+func _build_generated_police_insignia(uniform: Dictionary) -> void:
+    # The generated patrol GLB already contains the shirt, trousers, vest,
+    # belt and boots. Add only the game-specific insignia to avoid doubled gear.
+    var gear: Color = uniform.gear
+    var chest := _uniform_attachment("Spine02", "GeneratedPoliceChestInsignia")
+    var left_arm := _uniform_attachment("L_Upperarm", "GeneratedPoliceLeftSleeve")
+    var right_arm := _uniform_attachment("R_Upperarm", "GeneratedPoliceRightSleeve")
+    if chest:
+        _uniform_patch(chest, "PoliceChestUnitPatch", Vector3(-0.10, 0.08, -0.094), Vector2(0.09, 0.11), "res://assets/police/patches/" + str(uniform.patch), gear)
+        _uniform_patch(chest, "PoliceRankInsignia", Vector3(0.10, 0.08, -0.094), Vector2(0.085, 0.10), "res://assets/police/patches/ranks/" + str(uniform.rank_patch), gear)
+    if left_arm:
+        _uniform_patch(left_arm, "PoliceSleeveUnitPatch", Vector3(0, 0.0, -0.052), Vector2(0.07, 0.09), "res://assets/police/patches/" + str(uniform.patch), gear)
+    if right_arm:
+        _uniform_patch(right_arm, "PoliceSleeveRankPatch", Vector3(0, 0.0, -0.052), Vector2(0.07, 0.09), "res://assets/police/patches/ranks/" + str(uniform.rank_patch), gear)
+
+func _make_eye(parent: Node, node_name: String, pos: Vector3) -> MeshInstance3D:
+    var eye := MeshInstance3D.new()
+    eye.name = node_name
+    var mesh := SphereMesh.new()
+    mesh.radius = 0.028
+    mesh.height = 0.056
+    eye.mesh = mesh
+    eye.position = pos
+    var mat := StandardMaterial3D.new()
+    mat.albedo_color = Color("#1b2028")
+    mat.roughness = 0.2
+    eye.material_override = mat
+    parent.add_child(eye)
+    return eye
+
+func _build_materials() -> void:
+    skin_material = StandardMaterial3D.new()
+    skin_material.albedo_color = SKIN_TONES[2]
+    skin_material.roughness = 0.82
+    outfit_material = StandardMaterial3D.new()
+    outfit_material.albedo_color = OUTFITS[0]
+    outfit_material.roughness = 0.8
+    pants_material = StandardMaterial3D.new()
+    pants_material.albedo_color = Color("#202633")
+    pants_material.roughness = 0.9
+    dark_material = StandardMaterial3D.new()
+    dark_material.albedo_color = Color("#121820")
+    dark_material.roughness = 0.9
+
+func _add_bone(bone_name: String, parent_name: String, local_position: Vector3) -> int:
+    var index := skeleton.add_bone(bone_name)
+    bone_ids[bone_name] = index
+    if not parent_name.is_empty():
+        skeleton.set_bone_parent(index, int(bone_ids[parent_name]))
+    skeleton.set_bone_rest(index, Transform3D(Basis.IDENTITY, local_position))
+    return index
+
+func _build_skeleton() -> void:
+    skeleton = Skeleton3D.new()
+    skeleton.name = "WISE_Humanoid_Skeleton"
+    add_child(skeleton)
+    _add_bone("Root", "", Vector3.ZERO)
+    _add_bone("Pelvis", "Root", Vector3(0, 0.88, 0))
+    _add_bone("Spine", "Pelvis", Vector3(0, 0.22, 0))
+    _add_bone("Chest", "Spine", Vector3(0, 0.30, 0))
+    _add_bone("Neck", "Chest", Vector3(0, 0.31, 0))
+    _add_bone("Head", "Neck", Vector3(0, 0.12, 0))
+    _add_bone("LeftUpperArm", "Chest", Vector3(-0.29, 0.22, 0))
+    _add_bone("LeftLowerArm", "LeftUpperArm", Vector3(0, -0.43, 0))
+    _add_bone("RightUpperArm", "Chest", Vector3(0.29, 0.22, 0))
+    _add_bone("RightLowerArm", "RightUpperArm", Vector3(0, -0.43, 0))
+    _add_bone("LeftUpperLeg", "Pelvis", Vector3(-0.15, -0.13, 0))
+    _add_bone("LeftLowerLeg", "LeftUpperLeg", Vector3(0, -0.48, 0))
+    _add_bone("RightUpperLeg", "Pelvis", Vector3(0.15, -0.13, 0))
+    _add_bone("RightLowerLeg", "RightUpperLeg", Vector3(0, -0.48, 0))
+
+func _attach_capsule(bone_name: String, part_name: String, radius: float, height: float, local_offset: Vector3, material: Material) -> void:
+    var attachment := BoneAttachment3D.new()
+    attachment.name = part_name + "Attachment"
+    attachment.bone_name = bone_name
+    skeleton.add_child(attachment)
+    var mesh_instance := MeshInstance3D.new()
+    mesh_instance.name = part_name
+    var mesh := CapsuleMesh.new()
+    mesh.radius = radius
+    mesh.height = height
+    mesh_instance.mesh = mesh
+    mesh_instance.position = local_offset
+    mesh_instance.material_override = material
+    attachment.add_child(mesh_instance)
+
+func _attach_sphere(bone_name: String, part_name: String, radius: float, local_offset: Vector3, material: Material) -> void:
+    var attachment := BoneAttachment3D.new()
+    attachment.name = part_name + "Attachment"
+    attachment.bone_name = bone_name
+    skeleton.add_child(attachment)
+    var mesh_instance := MeshInstance3D.new()
+    mesh_instance.name = part_name
+    var mesh := SphereMesh.new()
+    mesh.radius = radius
+    mesh.height = radius * 2.0
+    mesh_instance.mesh = mesh
+    mesh_instance.position = local_offset
+    mesh_instance.material_override = material
+    attachment.add_child(mesh_instance)
+
+func _attach_shoe(bone_name: String, side: float) -> void:
+    var attachment := BoneAttachment3D.new()
+    attachment.name = "Shoe" + ("L" if side < 0 else "R") + "Attachment"
+    attachment.bone_name = bone_name
+    skeleton.add_child(attachment)
+    var shoe := MeshInstance3D.new()
+    var mesh := BoxMesh.new()
+    mesh.size = Vector3(0.22, 0.12, 0.36)
+    shoe.mesh = mesh
+    shoe.position = Vector3(0, -0.54, -0.07)
+    shoe.material_override = dark_material
+    attachment.add_child(shoe)
+
+func _build_visual_parts() -> void:
+    _attach_capsule("Pelvis", "PelvisClothing", 0.25, 0.48, Vector3(0, -0.02, 0), pants_material)
+    _attach_capsule("Spine", "Torso", 0.30, 0.82, Vector3(0, 0.13, 0), outfit_material)
+    _attach_capsule("Chest", "ChestClothing", 0.31, 0.48, Vector3(0, 0.08, 0), outfit_material)
+    _attach_capsule("Neck", "Neck", 0.105, 0.22, Vector3(0, 0.03, 0), skin_material)
+    _attach_sphere("Head", "Head", 0.22, Vector3(0, 0.02, 0), skin_material)
+    _attach_capsule("LeftUpperArm", "LeftUpperArm", 0.105, 0.50, Vector3(0, -0.22, 0), outfit_material)
+    _attach_capsule("LeftLowerArm", "LeftLowerArm", 0.085, 0.48, Vector3(0, -0.21, 0), skin_material)
+    _attach_capsule("RightUpperArm", "RightUpperArm", 0.105, 0.50, Vector3(0, -0.22, 0), outfit_material)
+    _attach_capsule("RightLowerArm", "RightLowerArm", 0.085, 0.48, Vector3(0, -0.21, 0), skin_material)
+    _attach_capsule("LeftUpperLeg", "LeftUpperLeg", 0.135, 0.58, Vector3(0, -0.25, 0), pants_material)
+    _attach_capsule("LeftLowerLeg", "LeftLowerLeg", 0.105, 0.58, Vector3(0, -0.25, 0), pants_material)
+    _attach_capsule("RightUpperLeg", "RightUpperLeg", 0.135, 0.58, Vector3(0, -0.25, 0), pants_material)
+    _attach_capsule("RightLowerLeg", "RightLowerLeg", 0.105, 0.58, Vector3(0, -0.25, 0), pants_material)
+    _attach_shoe("LeftLowerLeg", -1.0)
+    _attach_shoe("RightLowerLeg", 1.0)
+
+func set_motion(speed: float, is_grounded: bool = true) -> void:
+    motion_amount = clampf(speed / 7.2, 0.0, 1.0)
+    grounded = is_grounded
+    if animation_state in ["idle", "walk", "run", "fall"]:
+        animation_state = "run" if motion_amount > 0.72 else ("walk" if motion_amount > 0.08 else ("idle" if grounded else "fall"))
+
+func set_animation_state(state: String) -> void:
+    var requested := state.strip_edges().to_lower()
+    if requested in ["idle", "walk", "run", "sit", "stand", "interact", "work", "combat", "fall", "down"]:
+        animation_state = requested
+
+func set_surface_alignment(normal: Vector3) -> void:
+    if normal.length_squared() < 0.5:
+        return
+    surface_normal = normal.normalized()
+    var forward := -global_basis.z
+    forward.y = 0.0
+    if forward.length_squared() < 0.01:
+        forward = Vector3.FORWARD
+    forward = forward.normalized()
+    var right := forward.cross(surface_normal).normalized()
+    var corrected_forward := surface_normal.cross(right).normalized()
+    _surface_basis = Basis(right, surface_normal, -corrected_forward).orthonormalized()
+
+func set_lod_distance(distance: float) -> void:
+    var next_level := 0 if distance < 18.0 else (1 if distance < 42.0 else 2)
+    if next_level == lod_level:
+        return
+    lod_level = next_level
+    # Keep the rig and silhouette alive at distance, but hide small accessories
+    # that otherwise cost many draw calls in populated streets.
+    if external_cosmetics:
+        external_cosmetics.visible = lod_level < 2
+    if eye_left:
+        eye_left.visible = lod_level == 0
+    if eye_right:
+        eye_right.visible = lod_level == 0
+    if hair_mesh:
+        hair_mesh.visible = lod_level < 2 and hair_style_enabled
+
+func apply_network_appearance(data: Dictionary) -> void:
+    if data.is_empty():
+        return
+    if data.has("variant"):
+        set_variant(int(data.get("variant", variant_index)))
+    apply_appearance(data)
+    apply_official_uniform(data)
+
+func _process(delta: float) -> void:
+    # Tilt only the visual child, never the CharacterBody3D collider. This keeps
+    # feet planted on slopes while preserving authoritative movement orientation.
+    basis = _surface_basis if grounded else Basis.IDENTITY
+    quaternion = quaternion.slerp(basis.get_rotation_quaternion(), minf(delta * 9.0, 1.0))
+    if external_model_active:
+        var animation_player := find_child("AnimationPlayer", true, false) as AnimationPlayer
+        if animation_player:
+            var desired := animation_state
+            if animation_player.has_animation(desired) and animation_player.current_animation != desired:
+                animation_player.play(desired)
+        _animate_external_rig(delta)
+        return
+    animation_clock += delta * (2.0 + motion_amount * 8.0)
+    var swing := sin(animation_clock) * 0.62 * motion_amount
+    var arm_swing := -swing * 0.78
+    _set_bone_rotation("LeftUpperLeg", swing)
+    _set_bone_rotation("RightUpperLeg", -swing)
+    _set_bone_rotation("LeftLowerLeg", maxf(0.0, -swing) * 0.72)
+    _set_bone_rotation("RightLowerLeg", maxf(0.0, swing) * 0.72)
+    _set_bone_rotation("LeftUpperArm", arm_swing)
+    _set_bone_rotation("RightUpperArm", -arm_swing)
+    _set_bone_rotation("LeftLowerArm", 0.12 * motion_amount)
+    _set_bone_rotation("RightLowerArm", 0.12 * motion_amount)
+    _set_bone_rotation("Spine", sin(animation_clock * 0.5) * 0.025)
+    if not grounded:
+        _set_bone_rotation("LeftUpperLeg", -0.22)
+        _set_bone_rotation("RightUpperLeg", -0.22)
+
+func _set_bone_rotation(bone_name: String, angle: float) -> void:
+    if bone_ids.has(bone_name):
+        skeleton.set_bone_pose_rotation(int(bone_ids[bone_name]), Quaternion(Vector3.RIGHT, angle))
+
+func _index_external_bones() -> void:
+    external_bones["left_leg"] = _find_external_bone(["L_Thigh", "LeftUpLeg", "LeftUpperLeg", "thigh_l"])
+    external_bones["right_leg"] = _find_external_bone(["R_Thigh", "RightUpLeg", "RightUpperLeg", "thigh_r"])
+    external_bones["left_calf"] = _find_external_bone(["L_Calf", "LeftLeg", "LeftLowerLeg", "calf_l"])
+    external_bones["right_calf"] = _find_external_bone(["R_Calf", "RightLeg", "RightLowerLeg", "calf_r"])
+    external_bones["left_arm"] = _find_external_bone(["L_Upperarm", "LeftArm", "LeftUpperArm", "upperarm_l"])
+    external_bones["right_arm"] = _find_external_bone(["R_Upperarm", "RightArm", "RightUpperArm", "upperarm_r"])
+    external_bones["left_forearm"] = _find_external_bone(["L_Forearm", "LeftForeArm", "LeftLowerArm", "forearm_l"])
+    external_bones["right_forearm"] = _find_external_bone(["R_Forearm", "RightForeArm", "RightLowerArm", "forearm_r"])
+    external_bones["spine"] = _find_external_bone(["Spine2", "Spine1", "Spine", "spine_02"])
+    external_bones["left_foot"] = _find_external_bone(["L_Foot", "LeftFoot", "foot_l"])
+    external_bones["right_foot"] = _find_external_bone(["R_Foot", "RightFoot", "foot_r"])
+    external_bones["left_hand"] = _find_external_bone(["L_Hand", "LeftHand", "hand_l"])
+    external_bones["right_hand"] = _find_external_bone(["R_Hand", "RightHand", "hand_r"])
+    external_bones["head"] = _find_external_bone(["Head", "head"])
+    for key in external_bones:
+        var bone_index := int(external_bones[key])
+        if bone_index >= 0:
+            external_bind_pose[key] = external_skeleton.get_bone_pose_rotation(bone_index)
+
+func _find_external_bone(candidates: Array[String]) -> int:
+    if not external_skeleton:
+        return -1
+    for candidate in candidates:
+        var exact := external_skeleton.find_bone(candidate)
+        if exact >= 0:
+            return exact
+    for bone_index in range(external_skeleton.get_bone_count()):
+        var actual := external_skeleton.get_bone_name(bone_index).to_lower()
+        for candidate in candidates:
+            if actual == candidate.to_lower() or actual.ends_with(candidate.to_lower()):
+                return bone_index
+    return -1
+
+func _animate_external_rig(delta: float) -> void:
+    if not external_skeleton or external_bones.is_empty():
+        return
+    var active_motion := motion_amount if animation_state in ["walk", "run"] else 0.0
+    var rate := 2.0 + active_motion * (8.0 if animation_state == "run" else 5.0)
+    animation_clock += delta * rate
+    var swing := sin(animation_clock) * (0.62 if animation_state == "run" else 0.45) * active_motion
+    if animation_state == "fall":
+        swing = sin(animation_clock * 0.7) * 0.12
+    if animation_state in ["sit", "down"]:
+        _set_external_bone("left_leg", -0.95)
+        _set_external_bone("right_leg", -0.95)
+        _set_external_bone("left_calf", 1.15)
+        _set_external_bone("right_calf", 1.15)
+    else:
+        _set_external_bone("left_leg", swing)
+        _set_external_bone("right_leg", -swing)
+        _set_external_bone("left_calf", maxf(0.0, -swing) * 0.65)
+        _set_external_bone("right_calf", maxf(0.0, swing) * 0.65)
+    var arm_swing := swing * 0.72
+    if animation_state == "interact" or animation_state == "work":
+        arm_swing = sin(animation_clock * 1.8) * 0.10
+        _set_external_bone("left_arm", -0.42 + arm_swing)
+        _set_external_bone("right_arm", -0.42 - arm_swing)
+    elif animation_state == "combat":
+        _set_external_bone("left_arm", -0.72 + sin(animation_clock) * 0.06)
+        _set_external_bone("right_arm", -0.72 - sin(animation_clock) * 0.06)
+    else:
+        _set_external_bone("left_arm", -arm_swing)
+        _set_external_bone("right_arm", arm_swing)
+    _set_external_bone("left_forearm", 0.08 * active_motion)
+    _set_external_bone("right_forearm", 0.08 * active_motion)
+    var torso_sway := 0.028 if active_motion > 0.0 else 0.008
+    if animation_state in ["interact", "work"]:
+        torso_sway = 0.018
+    elif animation_state == "combat":
+        torso_sway = 0.035
+    _set_external_bone("spine", sin(animation_clock * 0.5) * torso_sway)
+    # Secondary motion keeps the full 41-bone rig readable without requiring
+    # a copyrighted mocap library or replacing the imported skinned model.
+    _set_external_bone("left_foot", -maxf(0.0, swing) * 0.22)
+    _set_external_bone("right_foot", -maxf(0.0, -swing) * 0.22)
+    if animation_state == "combat":
+        _set_external_bone("left_hand", -0.10)
+        _set_external_bone("right_hand", -0.10)
+    elif animation_state in ["interact", "work"]:
+        _set_external_bone("left_hand", sin(animation_clock * 1.8) * 0.08)
+        _set_external_bone("right_hand", -sin(animation_clock * 1.8) * 0.08)
+    else:
+        _set_external_bone("left_hand", 0.0)
+        _set_external_bone("right_hand", 0.0)
+    _set_external_bone("head", sin(animation_clock * 0.35) * (0.018 if active_motion > 0.0 else 0.008))
+
+func _set_external_bone(key: String, angle: float) -> void:
+    var bone_index := int(external_bones.get(key, -1))
+    if bone_index >= 0:
+        var base_pose: Quaternion = external_arm_rest_rotations.get(key, external_bind_pose.get(key, Quaternion.IDENTITY))
+        var pose := base_pose * Quaternion(Vector3.RIGHT, angle)
+        external_skeleton.set_bone_pose_rotation(bone_index, pose)
+
+func _apply_external_relaxed_pose() -> void:
+    if not external_skeleton:
+        return
+    # The source GLB is supplied in a T-pose. Gently lower both upper arms
+    # into a neutral A-pose while retaining the real skinned character.
+    external_arm_rest_rotations = {
+        "left_arm": external_bind_pose.get("left_arm", Quaternion.IDENTITY) * Quaternion(Vector3.BACK, -0.62),
+        "right_arm": external_bind_pose.get("right_arm", Quaternion.IDENTITY) * Quaternion(Vector3.BACK, 0.62)
+    }
+    for key in ["left_arm", "right_arm"]:
+        var bone_index := int(external_bones.get(key, -1))
+        if bone_index >= 0:
+            external_skeleton.set_bone_pose_rotation(bone_index, external_arm_rest_rotations[key])

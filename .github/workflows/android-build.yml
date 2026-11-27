@@ -1,0 +1,114 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Setup Godot
+        uses: firebelley/godot-export@v6.0.0
+        with:
+          godot_version: "4.4"
+          templates_version: "4.4"
+          relative_project_path: "./"
+          archive_output: true
+
+      - name: Export Android
+        run: |
+          mkdir -p export/android
+          godot --headless --export-release "Android" export/android/wise_city_rp.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wise-city-rp-apk
+          path: export/android/wise_city_rp.apk
+          retention-days: 30
+
+      - name: Upload APK (debug)
+        run: |
+          godot --headless --export-debug "Android" export/android/wise_city_rp_debug.apk
+        continue-on-error: true
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wise-city-rp-apk-debug
+          path: export/android/wise_city_rp_debug.apk
+          retention-days: 30
+        continue-on-error: true
+
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt
+
+      - name: Run backend tests
+        run: |
+          cd backend
+          python -m pytest tests/ -v --tb=short -x
+        continue-on-error: true
+
+      - name: Run Godot project integrity test
+        uses: firebelley/godot-export@v6.0.0
+        with:
+          godot_version: "4.4"
+          templates_version: "4.4"
+          relative_project_path: "./"
+
+      - name: Verify project loads
+        run: |
+          godot --headless --path . --check-only --quit
+        continue-on-error: true
+
+  release:
+    name: Create Release
+    needs: [build, test]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: wise-city-rp-apk
+          path: release/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: release/wise_city_rp.apk
+          generate_release_notes: true
