@@ -25,12 +25,12 @@ jobs:
           lfs: true
           fetch-depth: 0
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
+      - name: Verify Java 17
+        run: |
+          # Use pre-installed Java 17 on Ubuntu latest
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> $GITHUB_ENV
+          echo "/usr/lib/jvm/java-17-openjdk-amd64/bin" >> $GITHUB_PATH
+          java -version
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
