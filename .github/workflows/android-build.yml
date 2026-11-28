@@ -25,12 +25,27 @@ jobs:
           lfs: true
           fetch-depth: 0
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Java 17
+        uses: actions/setup-java@v4
         with:
-          api-level: 35
-          ndk-version: r26c
-          build-tools: 35.0.0
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Setup Android SDK
+        run: |
+          mkdir -p $HOME/android-sdk
+          cd $HOME/android-sdk
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q commandlinetools-linux-11076708_latest.zip
+          yes | ./cmdline-tools/bin/sdkmanager --licenses
+          ./cmdline-tools/bin/sdkmanager \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools" \
+            "cmdline-tools;latest"
+          echo "ANDROID_HOME=$HOME/android-sdk" >> $GITHUB_ENV
+          echo "$HOME/android-sdk/cmdline-tools/bin:$HOME/android-sdk/platform-tools" >> $GITHUB_PATH
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
