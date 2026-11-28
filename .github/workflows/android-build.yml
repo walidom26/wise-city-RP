@@ -26,26 +26,19 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Java 17
-        run: |
-          # Use pre-installed Java 17 on Ubuntu latest
-          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> $GITHUB_ENV
-          echo "/usr/lib/jvm/java-17-openjdk-amd64/bin" >> $GITHUB_PATH
-          java -version
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
 
       - name: Setup Android SDK
-        run: |
-          mkdir -p $HOME/android-sdk
-          cd $HOME/android-sdk
-          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q commandlinetools-linux-11076708_latest.zip
-          yes | ./cmdline-tools/bin/sdkmanager --licenses
-          ./cmdline-tools/bin/sdkmanager \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "platform-tools" \
-            "cmdline-tools;latest"
-          echo "ANDROID_HOME=$HOME/android-sdk" >> $GITHUB_ENV
-          echo "$HOME/android-sdk/cmdline-tools/bin:$HOME/android-sdk/platform-tools" >> $GITHUB_PATH
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 35
+          ndk-version: r26c
+          build-tools: 35.0.0
+          cmake-version: 3.22.1
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
