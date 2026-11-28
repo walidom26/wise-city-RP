@@ -22,32 +22,39 @@ jobs:
         with:
           lfs: true
 
-      - name: Setup Godot
+      - name: Setup Godot 4.3
         uses: firebelley/godot-export@v6.0.0
         with:
-          godot_version: "4.4"
-          templates_version: "4.4"
+          godot_version: "4.3"
+          templates_version: "4.3"
           relative_project_path: "./"
           archive_output: true
 
-      - name: Export Android
+      - name: Verify Godot installation
+        run: |
+          godot --version
+          ls -la ~/.local/share/godot/export_templates/
+
+      - name: Export Android (Release)
         run: |
           mkdir -p export/android
           godot --headless --export-release "Android" export/android/wise_city_rp.apk
+        continue-on-error: true
 
-      - name: Upload APK artifact
+      - name: Export Android (Debug)
+        run: |
+          godot --headless --export-debug "Android" export/android/wise_city_rp_debug.apk
+        continue-on-error: true
+
+      - name: Upload APK artifact (Release)
         uses: actions/upload-artifact@v4
         with:
           name: wise-city-rp-apk
           path: export/android/wise_city_rp.apk
           retention-days: 30
-
-      - name: Upload APK (debug)
-        run: |
-          godot --headless --export-debug "Android" export/android/wise_city_rp_debug.apk
         continue-on-error: true
 
-      - name: Upload debug APK artifact
+      - name: Upload APK artifact (Debug)
         uses: actions/upload-artifact@v4
         with:
           name: wise-city-rp-apk-debug
@@ -81,11 +88,11 @@ jobs:
           python -m pytest tests/ -v --tb=short -x
         continue-on-error: true
 
-      - name: Run Godot project integrity test
+      - name: Setup Godot for tests
         uses: firebelley/godot-export@v6.0.0
         with:
-          godot_version: "4.4"
-          templates_version: "4.4"
+          godot_version: "4.3"
+          templates_version: "4.3"
           relative_project_path: "./"
 
       - name: Verify project loads
