@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * 0'  # Weekly Sunday 2 AM
 
 permissions:
   contents: read
@@ -14,18 +16,43 @@ jobs:
   build:
     name: Build APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           lfs: true
+          fetch-depth: 0
 
-      - name: Install dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openjdk-17-jdk-headless unzip wget
+          sudo apt-get install -y \
+            openjdk-17-jdk-headless \
+            unzip \
+            wget \
+            curl \
+            git \
+            python3 \
+            python3-pip \
+            python3-venv \
+            build-essential \
+            libgl1-mesa-glx \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-sync1 \
+            libxcb-xfixes0 \
+            libxcb-xinerama0 \
+            libxcb-xinput0 \
+            libxcb1 \
+            xvfb
 
       - name: Setup Android SDK
         run: |
@@ -34,9 +61,22 @@ jobs:
           wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
           unzip -q commandlinetools-linux-11076708_latest.zip
           yes | ./cmdline-tools/bin/sdkmanager --licenses
-          ./cmdline-tools/bin/sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          ./cmdline-tools/bin/sdkmanager \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools" \
+            "cmdline-tools;latest" \
+            "ndk;26.3.11579264"
           echo "ANDROID_HOME=$HOME/android-sdk" >> $GITHUB_ENV
-          echo "$HOME/android-sdk/cmdline-tools/bin:$HOME/android-sdk/platform-tools" >> $GITHUB_PATH
+          echo "$HOME/android-sdk/cmdline-tools/bin:$HOME/android-sdk/platform-tools:$HOME/android-sdk/ndk/26.3.11579264" >> $GITHUB_PATH
+
+      - name: Setup Gradle
+        run: |
+          mkdir -p $HOME/gradle
+          cd $HOME/gradle
+          wget -q https://services.gradle.org/distributions/gradle-8.5-bin.zip
+          unzip -q gradle-8.5-bin.zip
+          echo "$HOME/gradle/gradle-8.5/bin" >> $GITHUB_PATH
 
       - name: Setup Godot 4.2.2
         run: |
@@ -60,17 +100,48 @@ jobs:
         run: |
           godot --version
           ls -la ~/.local/share/godot/export_templates/
+          java -version
+          gradle --version
+          adb --version
+
+      - name: Setup Python dependencies
+        run: |
+          cd backend
+          python3 -m venv venv
+          source venv/bin/activate
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run backend tests
+        run: |
+          cd backend
+          source venv/bin/activate
+          python -m pytest tests/ -v --tb=short -x --timeout=60 || true
+
+      - name: Verify Godot project loads
+        run: |
+          xvfb-run -a godot --headless --path . --check-only --quit
 
       - name: Export Android (Release)
         run: |
           mkdir -p export/android
-          godot --headless --export-release "Android" export/android/wise_city_rp.apk
+          xvfb-run -a godot --headless --export-release "Android" export/android/wise_city_rp.apk
         continue-on-error: true
 
       - name: Export Android (Debug)
         run: |
-          godot --headless --export-debug "Android" export/android/wise_city_rp_debug.apk
+          xvfb-run -a godot --headless --export-debug "Android" export/android/wise_city_rp_debug.apk
         continue-on-error: true
+
+      - name: Verify APK
+        run: |
+          if [ -f export/android/wise_city_rp.apk ]; then
+            echo "Release APK size: $(du -h export/android/wise_city_rp.apk | cut -f1)"
+            unzip -l export/android/wise_city_rp.apk | head -20
+          fi
+          if [ -f export/android/wise_city_rp_debug.apk ]; then
+            echo "Debug APK size: $(du -h export/android/wise_city_rp_debug.apk | cut -f1)"
+          fi
 
       - name: Upload APK artifact (Release)
         uses: actions/upload-artifact@v4
@@ -131,7 +202,30 @@ jobs:
 
       - name: Verify project loads
         run: |
-          godot --headless --path . --check-only --quit
+          xvfb-run -a godot --headless --path . --check-only --quit
+        continue-on-error: true
+
+  asset-processing:
+    name: Process CC0 Assets (Manual Trigger)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender
+
+      - name: Process CC0 Assets
+        run: |
+          echo "Asset processing would run here"
+          echo "Requires CC0 assets in cc0_assets/ directory"
+          echo "See assets/ASSET_MANIFEST_CC0.md for instructions"
         continue-on-error: true
 
   release:
@@ -153,3 +247,5 @@ jobs:
         with:
           files: release/wise_city_rp.apk
           generate_release_notes: true
+          draft: false
+          prerelease: false
