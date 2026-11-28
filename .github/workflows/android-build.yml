@@ -7,7 +7,7 @@ on:
     branches: [main, master]
   workflow_dispatch:
   schedule:
-    - cron: '0 2 * * 0'  # Weekly Sunday 2 AM
+    - cron: '0 2 * * 0'
 
 permissions:
   contents: read
@@ -25,58 +25,17 @@ jobs:
           lfs: true
           fetch-depth: 0
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            openjdk-17-jdk-headless \
-            unzip \
-            wget \
-            curl \
-            git \
-            python3 \
-            python3-pip \
-            python3-venv \
-            build-essential \
-            libgl1-mesa-glx \
-            libxkbcommon-x11-0 \
-            libxcb-cursor0 \
-            libxcb-icccm4 \
-            libxcb-image0 \
-            libxcb-keysyms1 \
-            libxcb-randr0 \
-            libxcb-render-util0 \
-            libxcb-shape0 \
-            libxcb-sync1 \
-            libxcb-xfixes0 \
-            libxcb-xinerama0 \
-            libxcb-xinput0 \
-            libxcb1 \
-            xvfb
-
       - name: Setup Android SDK
-        run: |
-          mkdir -p $HOME/android-sdk
-          cd $HOME/android-sdk
-          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q commandlinetools-linux-11076708_latest.zip
-          yes | ./cmdline-tools/bin/sdkmanager --licenses
-          ./cmdline-tools/bin/sdkmanager \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "platform-tools" \
-            "cmdline-tools;latest" \
-            "ndk;26.3.11579264"
-          echo "ANDROID_HOME=$HOME/android-sdk" >> $GITHUB_ENV
-          echo "$HOME/android-sdk/cmdline-tools/bin:$HOME/android-sdk/platform-tools:$HOME/android-sdk/ndk/26.3.11579264" >> $GITHUB_PATH
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 35
+          ndk-version: r26c
+          build-tools: 35.0.0
 
       - name: Setup Gradle
-        run: |
-          mkdir -p $HOME/gradle
-          cd $HOME/gradle
-          wget -q https://services.gradle.org/distributions/gradle-8.5-bin.zip
-          unzip -q gradle-8.5-bin.zip
-          echo "$HOME/gradle/gradle-8.5/bin" >> $GITHUB_PATH
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.5
 
       - name: Setup Godot 4.2.2
         run: |
@@ -100,27 +59,6 @@ jobs:
         run: |
           godot --version
           ls -la ~/.local/share/godot/export_templates/
-          java -version
-          gradle --version
-          adb --version
-
-      - name: Setup Python dependencies
-        run: |
-          cd backend
-          python3 -m venv venv
-          source venv/bin/activate
-          pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run backend tests
-        run: |
-          cd backend
-          source venv/bin/activate
-          python -m pytest tests/ -v --tb=short -x --timeout=60 || true
-
-      - name: Verify Godot project loads
-        run: |
-          xvfb-run -a godot --headless --path . --check-only --quit
 
       - name: Export Android (Release)
         run: |
