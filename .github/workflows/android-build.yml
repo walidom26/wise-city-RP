@@ -54,10 +54,14 @@ jobs:
           ls -la $HOME/android-sdk/
           $HOME/android-sdk/cmdline-tools/bin/sdkmanager --list | head -20
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.5
+      - name: Setup Gradle (Manual)
+        run: |
+          mkdir -p $HOME/gradle
+          cd $HOME/gradle
+          wget -q https://services.gradle.org/distributions/gradle-8.5-bin.zip
+          unzip -q gradle-8.5-bin.zip
+          echo "$HOME/gradle/gradle-8.5/bin" >> $GITHUB_PATH
+          gradle --version
 
       - name: Setup Godot 4.2.2
         run: |
