@@ -22,13 +22,39 @@ jobs:
         with:
           lfs: true
 
-      - name: Setup Godot 4.3
-        uses: firebelley/godot-export@v6.0.0
-        with:
-          godot_version: "4.3"
-          templates_version: "4.3"
-          relative_project_path: "./"
-          archive_output: true
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openjdk-17-jdk-headless unzip wget
+
+      - name: Setup Android SDK
+        run: |
+          mkdir -p $HOME/android-sdk
+          cd $HOME/android-sdk
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q commandlinetools-linux-11076708_latest.zip
+          yes | ./cmdline-tools/bin/sdkmanager --licenses
+          ./cmdline-tools/bin/sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          echo "ANDROID_HOME=$HOME/android-sdk" >> $GITHUB_ENV
+          echo "$HOME/android-sdk/cmdline-tools/bin:$HOME/android-sdk/platform-tools" >> $GITHUB_PATH
+
+      - name: Setup Godot 4.2.2
+        run: |
+          mkdir -p $HOME/godot
+          cd $HOME/godot
+          wget -q https://github.com/godotengine/godot/releases/download/4.2.2-stable/Godot_v4.2.2-stable_linux.x86_64.zip
+          unzip -q Godot_v4.2.2-stable_linux.x86_64.zip
+          mv Godot_v4.2.2-stable_linux.x86_64 godot
+          chmod +x godot
+          echo "$HOME/godot" >> $GITHUB_PATH
+
+      - name: Download Godot 4.2.2 Export Templates
+        run: |
+          mkdir -p $HOME/.local/share/godot/export_templates/4.2.2.stable
+          cd $HOME/.local/share/godot/export_templates/4.2.2.stable
+          wget -q https://github.com/godotengine/godot/releases/download/4.2.2-stable/Godot_v4.2.2-stable_export_templates.tpz
+          unzip -q Godot_v4.2.2-stable_export_templates.tpz
+          ls -la
 
       - name: Verify Godot installation
         run: |
@@ -89,11 +115,19 @@ jobs:
         continue-on-error: true
 
       - name: Setup Godot for tests
-        uses: firebelley/godot-export@v6.0.0
-        with:
-          godot_version: "4.3"
-          templates_version: "4.3"
-          relative_project_path: "./"
+        run: |
+          mkdir -p $HOME/godot
+          cd $HOME/godot
+          wget -q https://github.com/godotengine/godot/releases/download/4.2.2-stable/Godot_v4.2.2-stable_linux.x86_64.zip
+          unzip -q Godot_v4.2.2-stable_linux.x86_64.zip
+          mv Godot_v4.2.2-stable_linux.x86_64 godot
+          chmod +x godot
+          echo "$HOME/godot" >> $GITHUB_PATH
+          
+          mkdir -p $HOME/.local/share/godot/export_templates/4.2.2.stable
+          cd $HOME/.local/share/godot/export_templates/4.2.2.stable
+          wget -q https://github.com/godotengine/godot/releases/download/4.2.2-stable/Godot_v4.2.2-stable_export_templates.tpz
+          unzip -q Godot_v4.2.2-stable_export_templates.tpz
 
       - name: Verify project loads
         run: |
